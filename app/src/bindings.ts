@@ -131,6 +131,9 @@ export const commands = {
 	/**  ¿«Pull» reaplica tus commits encima (rebase, historial lineal) en vez de crear una fusión? */
 	pullRebase: () => __TAURI_INVOKE<boolean>("pull_rebase"),
 	setPullRebase: (on: boolean) => __TAURI_INVOKE<null>("set_pull_rebase", { on }),
+	/**  Preferencia de tema visual (`"system"`, `"light"` o `"dark"`). */
+	theme: () => __TAURI_INVOKE<string>("theme"),
+	setTheme: (theme: string) => __TAURI_INVOKE<null>("set_theme", { theme }),
 	/**  Qué cambia `other` respecto a `base` (diff desde su ancestro común) y cuántos commits difieren. */
 	compareBranches: (path: string, base: string, other: string) => __TAURI_INVOKE<Comparison>("compare_branches", { path, base, other }),
 	compareDiff: (path: string, base: string, other: string, file: string) => __TAURI_INVOKE<string>("compare_diff", { path, base, other, file }),
@@ -139,6 +142,14 @@ export const commands = {
 	fileAction: (action: FileAction, repo: string, file: string) => __TAURI_INVOKE<null>("file_action", { action, repo, file }),
 	/**  Añade el archivo a `.gitignore` del repo. */
 	ignoreFile: (path: string, file: string) => __TAURI_INVOKE<null>("ignore_file", { path, file }),
+	devInspect: (path: string) => __TAURI_INVOKE<EnvReportDto_Serialize>("dev_inspect", { path }),
+	devInitEnv: (path: string) => __TAURI_INVOKE<string>("dev_init_env", { path }),
+	devScanSecrets: (path: string, files: string[]) => __TAURI_INVOKE<SecretFinding[]>("dev_scan_secrets", { path, files }),
+	devRepoTrusted: (path: string) => __TAURI_INVOKE<boolean>("dev_repo_trusted", { path }),
+	devSetRepoTrusted: (path: string, trusted: boolean) => __TAURI_INVOKE<null>("dev_set_repo_trusted", { path, trusted }),
+	devStartTask: (path: string, taskId: string) => __TAURI_INVOKE<DevRunInfoDto>("dev_start_task", { path, taskId }),
+	devStopTask: (runId: number) => __TAURI_INVOKE<null>("dev_stop_task", { runId }),
+	devRunningTasks: (path: string | null) => __TAURI_INVOKE<DevRunInfoDto[]>("dev_running_tasks", { path }),
 };
 
 /* Types */
@@ -214,11 +225,72 @@ export type Comparison = {
 	files: CmpFile[],
 };
 
+export type DevRunInfoDto = {
+	run_id: number,
+	task_id: string,
+	label: string,
+	worktree: string,
+	pid: number,
+	started_at: number,
+	urls: string[],
+};
+
+/**  Tarea segura resuelta desde los manifiestos del worktree. */
+export type DevTask = {
+	id: string,
+	label: string,
+	stack: string,
+	command_preview: string,
+};
+
+export type EnvReportDto = EnvReportDto_Serialize | EnvReportDto_Deserialize;
+
+export type EnvReportDto_Deserialize = {
+	worktree: string,
+	stacks: string[],
+	node?: NodeInfo | null,
+	rust?: RustInfo | null,
+	python?: PythonInfo | null,
+	tasks: DevTask[],
+	env: EnvStatus_Deserialize,
+};
+
+export type EnvReportDto_Serialize = {
+	worktree: string,
+	stacks: string[],
+	node: NodeInfo | null,
+	rust: RustInfo | null,
+	python: PythonInfo | null,
+	tasks: DevTask[],
+	env: EnvStatus_Serialize,
+};
+
+/**  Estado de paridad entre la plantilla `.env.*` y `.env` sin exponer valores. */
+export type EnvStatus = EnvStatus_Serialize | EnvStatus_Deserialize;
+
+/**  Estado de paridad entre la plantilla `.env.*` y `.env` sin exponer valores. */
+export type EnvStatus_Deserialize = {
+	has_env: boolean,
+	template?: string | null,
+	missing_keys: string[],
+	empty_keys: string[],
+};
+
+/**  Estado de paridad entre la plantilla `.env.*` y `.env` sin exponer valores. */
+export type EnvStatus_Serialize = {
+	has_env: boolean,
+	template: string | null,
+	missing_keys: string[],
+	empty_keys: string[],
+};
+
 export type FileAction = "Reveal" | "Editor" | "Default";
 
 export type FileChange = {
 	path: string,
 	kind: string,
+	additions: number,
+	deletions: number,
 };
 
 export type GhCode = {
@@ -293,6 +365,16 @@ export type Message = {
 	body: string,
 };
 
+/**  Metadatos detectados para proyectos Node / JS / Deno. */
+export type NodeInfo = {
+	manager: string,
+	lockfiles: string[],
+	scripts: string[],
+	has_dependencies: boolean,
+	missing_node_modules: boolean,
+	is_workspace: boolean,
+};
+
 /**  `lines: null` = archivo completo; si no, índices de líneas `+`/`-` del diff. */
 export type Pick = Pick_Serialize | Pick_Deserialize;
 
@@ -359,6 +441,12 @@ export type PrFile_Serialize = {
 	additions: number,
 	deletions: number,
 	patch: string | null,
+};
+
+/**  Metadatos detectados para proyectos Python (`pyproject.toml` / `requirements.txt`). */
+export type PythonInfo = {
+	manager: string,
+	missing_venv: boolean,
 };
 
 export type ReflogEntry = {
@@ -440,6 +528,20 @@ export type RepoSync = {
 	 */
 	status: string,
 	detail: string,
+};
+
+/**  Metadatos detectados para proyectos Rust (`Cargo.toml`). */
+export type RustInfo = {
+	has_bin: boolean,
+	is_workspace: boolean,
+};
+
+/**  Hallazgo de archivo sensible o posible secreto sin incluir el fragmento secreto. */
+export type SecretFinding = {
+	path: string,
+	line: number,
+	rule: string,
+	description: string,
 };
 
 export type StaleBranch = {

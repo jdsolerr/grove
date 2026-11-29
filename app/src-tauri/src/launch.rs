@@ -111,6 +111,15 @@ pub enum FileAction {
     Default,
 }
 
+fn is_blocked_windows_executable(path: &Path) -> bool {
+    const BLOCKED: &[&str] = &["exe", "bat", "cmd", "vbs", "ps1", "com", "scr", "hta", "msi"];
+    let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
+        return false;
+    };
+    let ext = ext.trim_end_matches(['.', ' ']).to_ascii_lowercase();
+    BLOCKED.contains(&ext.as_str())
+}
+
 /// Acciones sobre un archivo del repo (menú contextual de Cambios).
 pub fn file_action(action: FileAction, repo: &Path, file: &str) -> Result<(), String> {
     grove_git::current_branch(repo).map_err(|e| e.to_string())?;
@@ -136,18 +145,39 @@ pub fn file_action(action: FileAction, repo: &Path, file: &str) -> Result<(), St
             spawn(c)
         }
         FileAction::Default => {
-            let mut c;
-            if cfg!(target_os = "macos") {
-                c = Command::new("open");
-                c.arg(&full);
-            } else if cfg!(windows) {
-                c = Command::new("cmd");
-                c.args(["/C", "start", ""]).arg(&full);
-            } else {
-                c = Command::new("xdg-open");
-                c.arg(&full);
+            #[cfg(windows)]
+            {
+                if is_blocked_windows_executable(&full) {
+                    return Err("por seguridad, no se permite abrir archivos ejecutables directamente".into());
+                }
+                return tauri_plugin_opener::open_path(&full, None::<&str>).map_err(|e| e.to_string());
             }
-            spawn(c)
+            #[cfg(not(windows))]
+            {
+                let mut c = if cfg!(target_os = "macos") {
+                    Command::new("open")
+                } else {
+                    Command::new("xdg-open")
+                };
+                c.arg(&full);
+                spawn(c)
+            }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bloquea_ejecutables_peligrosos_en_windows() {
+        for ext in ["exe", "bat", "cmd", "vbs", "ps1", "com", "scr", "hta", "msi", "EXE", "Ps1"] {
+            assert!(is_blocked_windows_executable(Path::new(&format!("script.{ext}"))), "{ext}");
+        }
+        assert!(is_blocked_windows_executable(Path::new("nested/evil.cmd.")));
+        assert!(!is_blocked_windows_executable(Path::new("src/App.tsx")));
+        assert!(!is_blocked_windows_executable(Path::new("README.md")));
+        assert!(!is_blocked_windows_executable(Path::new("Makefile")));
     }
 }

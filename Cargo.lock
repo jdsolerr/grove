@@ -2703,6 +2703,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "grove-ai",
+ "grove-dev",
  "grove-git",
  "grove-github",
  "grove-store",
@@ -2727,6 +2728,18 @@ dependencies = [
  "keyring",
  "serde_json",
  "ureq",
+]
+
+[[package]]
+name = "grove-dev"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "regex",
+ "serde",
+ "serde_json",
+ "specta",
+ "toml 0.8.2",
 ]
 
 [[package]]

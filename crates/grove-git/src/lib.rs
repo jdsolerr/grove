@@ -25,43 +25,111 @@ pub fn log(path: &Path, limit: usize) -> Result<Vec<String>> {
     Ok(out)
 }
 
-/// Archivo cambiado: ruta relativa y tipo (`Added`, `Modified`, `Removed`, ...).
+/// Archivo cambiado: ruta relativa, tipo (`Added`, `Modified`, `Removed`, ...) y líneas añadidas/borradas.
 pub struct FileChange {
     pub path: String,
     pub kind: String,
+    pub additions: u32,
+    pub deletions: u32,
+}
+
+const EMPTY_TREE: &str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
+
+fn change_kind(st: &str) -> &'static str {
+    match st.trim().as_bytes().first() {
+        Some(b'A') => "Added",
+        Some(b'D') => "Removed",
+        Some(b'T') => "TypeChange",
+        _ => "Modified",
+    }
+}
+
+/// Parsea `git ... --numstat --no-renames -z`: `(additions, deletions)` por ruta (`0, 0` en binarios).
+fn parse_numstat(stats: &str) -> std::collections::HashMap<&str, (u32, u32)> {
+    stats
+        .split('\0')
+        .filter_map(|r| {
+            let mut f = r.splitn(3, '\t');
+            let (a, d, p) = (f.next()?.trim_start_matches('\n'), f.next()?, f.next()?);
+            Some((p.trim_start_matches('\n'), (a.parse().unwrap_or(0), d.parse().unwrap_or(0))))
+        })
+        .collect()
+}
+
+fn collect_file_changes(names: &str, nums: &std::collections::HashMap<&str, (u32, u32)>) -> Vec<FileChange> {
+    let mut files = Vec::new();
+    let mut it = names.split('\0');
+    while let (Some(st), Some(p)) = (it.next(), it.next()) {
+        if st.trim().is_empty() {
+            continue;
+        }
+        let (additions, deletions) = nums.get(p).copied().unwrap_or((0, 0));
+        files.push(FileChange {
+            path: p.into(),
+            kind: change_kind(st).into(),
+            additions,
+            deletions,
+        });
+    }
+    files
+}
+
+/// Conteo rápido de líneas en texto UTF-8 para archivos nuevos sin seguimiento (`0` en binario, no UTF-8 o error).
+fn count_untracked_lines(path: &Path, rel: &str) -> u32 {
+    let p = path.join(rel);
+    let Ok(meta) = std::fs::symlink_metadata(&p) else { return 0 };
+    if !meta.is_file() || meta.len() == 0 || meta.len() > MAX_DIFF as u64 {
+        return 0;
+    }
+    let Ok(bytes) = std::fs::read(&p) else { return 0 };
+    if bytes.contains(&0) {
+        return 0;
+    }
+    let Ok(text) = std::str::from_utf8(&bytes) else { return 0 };
+    text.lines().count().min(u32::MAX as usize) as u32
 }
 
 pub fn status_files(path: &Path) -> Result<Vec<FileChange>> {
     let repo = gix::open(path)?;
-    let mut items: Vec<FileChange> = repo
+    let has_head = repo.head_id().is_ok();
+    let mut items: Vec<(String, String)> = repo
         .status(gix::progress::Discard)?
         .into_index_worktree_iter(Vec::new())?
         .filter_map(Result::ok)
-        .filter_map(|i| {
-            Some(FileChange {
-                path: i.rela_path().to_string(),
-                kind: format!("{:?}", i.summary()?),
-            })
-        })
+        .filter_map(|i| Some((i.rela_path().to_string(), format!("{:?}", i.summary()?))))
         .collect();
     // gix compara índice↔worktree: lo que ya está en staging (`git add` hecho fuera de Grove)
     // y quedó igual al worktree no aparece. Se completa con índice↔HEAD.
-    let seen: std::collections::HashSet<String> = items.iter().map(|c| c.path.clone()).collect();
+    let seen: std::collections::HashSet<String> = items.iter().map(|(p, _)| p.clone()).collect();
     let staged = git(path, &["diff", "--cached", "--name-status", "--no-renames", "-z"])?;
     let mut f = staged.split('\0');
     while let (Some(st), Some(p)) = (f.next(), f.next()) {
         if st.is_empty() || seen.contains(p) {
             continue;
         }
-        let kind = match st {
-            "A" => "Added",
-            "D" => "Removed",
-            "T" => "TypeChange",
-            _ => "Modified",
-        };
-        items.push(FileChange { path: p.into(), kind: kind.into() });
+        items.push((p.into(), change_kind(st).into()));
     }
-    Ok(items)
+    if items.is_empty() {
+        return Ok(Vec::new());
+    }
+    let stats = if has_head {
+        git(path, &["-c", "core.quotepath=false", "diff", "--no-renames", "--numstat", "-z", "HEAD"])?
+    } else {
+        git(path, &["-c", "core.quotepath=false", "diff", "--no-renames", "--numstat", "-z", EMPTY_TREE])
+            .or_else(|_| git(path, &["-c", "core.quotepath=false", "diff", "--cached", "--no-renames", "--numstat", "-z"]))
+            .unwrap_or_default()
+    };
+    let nums = parse_numstat(&stats);
+    Ok(items
+        .into_iter()
+        .map(|(p, kind)| {
+            let (additions, deletions) = nums
+                .get(p.as_str())
+                .copied()
+                .unwrap_or_else(|| if kind == "Added" { (count_untracked_lines(path, &p), 0) } else { (0, 0) });
+            FileChange { path: p, kind, additions, deletions }
+        })
+        .collect())
 }
 
 pub struct Commit {
@@ -247,23 +315,18 @@ pub fn stash_op(path: &Path, index: u32, op: &str) -> Result<()> {
 /// Archivos de un stash (incluye los nuevos sin seguimiento): (estado, ruta).
 pub fn stash_files(path: &Path, index: u32) -> Result<Vec<FileChange>> {
     let r = format!("stash@{{{index}}}");
-    let out = git(path, &["stash", "show", "--include-untracked", "--name-status", "-z", &r])?;
-    let mut v = Vec::new();
-    let mut it = out.split('\0');
-    while let (Some(st), Some(p)) = (it.next(), it.next()) {
-        let kind = match st.trim().chars().next() {
-            Some('A') => "Added",
-            Some('D') => "Removed",
-            _ => "Modified",
-        };
-        v.push(FileChange { path: p.into(), kind: kind.into() });
-    }
-    Ok(v)
+    let (names, stats) = std::thread::scope(|s| {
+        let n = s.spawn(|| git(path, &["-c", "core.quotepath=false", "stash", "show", "--include-untracked", "--name-status", "--no-renames", "-z", &r]));
+        let t = s.spawn(|| git(path, &["-c", "core.quotepath=false", "stash", "show", "--include-untracked", "--numstat", "--no-renames", "-z", &r]));
+        (n.join().unwrap(), t.join().unwrap())
+    });
+    let (names, stats) = (names?, stats?);
+    let nums = parse_numstat(&stats);
+    Ok(collect_file_changes(&names, &nums))
 }
 
 /// Diff de un archivo dentro de un stash: contra la base, o contra vacío si era un archivo nuevo.
 pub fn stash_diff(path: &Path, index: u32, file: &str) -> Result<String> {
-    const EMPTY_TREE: &str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
     let r = format!("stash@{{{index}}}");
     let tracked = git(path, &["diff", "--no-color", "--no-ext-diff", &format!("{r}^1"), &r, "--", file])?;
     if !tracked.is_empty() {
@@ -1270,8 +1333,8 @@ pub fn commit_info(path: &Path, id: &str) -> Result<CommitInfo> {
     // Tres `git show` independientes: en paralelo el detalle tarda lo de uno solo.
     let (meta, names, stats) = std::thread::scope(|s| {
         let m = s.spawn(|| git(path, &["show", "-s", "--format=%H%x00%an%x00%ae%x00%at%x00%B", id]));
-        let n = s.spawn(|| git(path, &["show", "--format=", "--name-status", "--no-renames", "-m", "--first-parent", "-z", id]));
-        let t = s.spawn(|| git(path, &["show", "--format=", "--numstat", "-m", "--first-parent", id]));
+        let n = s.spawn(|| git(path, &["-c", "core.quotepath=false", "show", "--format=", "--name-status", "--no-renames", "-m", "--first-parent", "-z", id]));
+        let t = s.spawn(|| git(path, &["-c", "core.quotepath=false", "show", "--format=", "--numstat", "--no-renames", "-m", "--first-parent", "-z", id]));
         (m.join().unwrap(), n.join().unwrap(), t.join().unwrap())
     });
     let (meta, names, stats) = (meta?, names?, stats?);
@@ -1279,27 +1342,11 @@ pub fn commit_info(path: &Path, id: &str) -> Result<CommitInfo> {
     let (full, author, email, time, msg) = (f.next(), f.next(), f.next(), f.next(), f.next());
     let msg = msg.unwrap_or("").trim();
     let (summary, body) = msg.split_once('\n').map_or((msg, ""), |(a, b)| (a, b.trim()));
-    let mut files = Vec::new();
-    let mut it = names.split('\0');
-    while let (Some(st), Some(p)) = (it.next(), it.next()) {
-        let st = st.trim();
-        if st.is_empty() {
-            continue;
-        }
-        let kind = match &st[..1] {
-            "A" => "Added",
-            "D" => "Removed",
-            "T" => "TypeChange",
-            _ => "Modified",
-        };
-        files.push(FileChange { path: p.into(), kind: kind.into() });
-    }
-    let (mut additions, mut deletions) = (0u32, 0u32);
-    for l in stats.lines() {
-        let mut c = l.split('\t');
-        additions += c.next().and_then(|n| n.parse::<u32>().ok()).unwrap_or(0);
-        deletions += c.next().and_then(|n| n.parse::<u32>().ok()).unwrap_or(0);
-    }
+    let nums = parse_numstat(&stats);
+    let files = collect_file_changes(&names, &nums);
+    let (additions, deletions) = nums
+        .values()
+        .fold((0u32, 0u32), |(a, d), &(fa, fd)| (a.saturating_add(fa), d.saturating_add(fd)));
     Ok(CommitInfo {
         additions,
         deletions,
@@ -1500,8 +1547,8 @@ mod tests {
         fs::write(d.join("nuevo"), "n\n").unwrap();
         stash_push(&d, "x").unwrap();
         let f = stash_files(&d, 0).unwrap();
-        assert!(f.iter().any(|c| c.path == "a" && c.kind == "Modified"));
-        assert!(f.iter().any(|c| c.path == "nuevo" && c.kind == "Added"));
+        assert!(f.iter().any(|c| c.path == "a" && c.kind == "Modified" && c.additions == 1 && c.deletions == 1));
+        assert!(f.iter().any(|c| c.path == "nuevo" && c.kind == "Added" && c.additions == 1 && c.deletions == 0));
         assert!(stash_diff(&d, 0, "a").unwrap().contains("+cambio"));
         assert!(stash_diff(&d, 0, "nuevo").unwrap().contains("+n"));
 
@@ -1807,14 +1854,55 @@ mod tests {
         assert_eq!((info.summary.as_str(), info.body.as_str()), ("tercero", "cuerpo largo"));
         assert_eq!(info.files.len(), 1);
         assert_eq!((info.additions, info.deletions), (1, 0));
-        assert_eq!((info.files[0].path.as_str(), info.files[0].kind.as_str()), ("n", "Added"));
+        assert_eq!((info.files[0].path.as_str(), info.files[0].kind.as_str(), info.files[0].additions, info.files[0].deletions), ("n", "Added", 1, 0));
         assert!(commit_diff(&d, &all[0].id, "n").unwrap().contains("+x"));
         // commit raíz: todo es "Added"
         let root = commit_info(&d, &all[1].id).unwrap();
-        assert_eq!(root.files[0].kind, "Added");
+        assert_eq!((root.files[0].kind.as_str(), root.files[0].additions, root.files[0].deletions), ("Added", 1, 0));
         assert!(commit_diff(&d, "--output=/tmp/x", "n").is_err());
         assert_eq!(identity(&d).unwrap().0, "t");
         let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn status_files_counts_tracked_untracked_and_binary() {
+        let d = repo("sfc");
+        assert!(status_files(&d).unwrap().is_empty());
+        fs::write(d.join("gone"), "x\ny\n").unwrap();
+        git(&d, &["add", "gone"]).unwrap();
+        git(&d, &["commit", "-qm", "add gone"]).unwrap();
+
+        fs::write(d.join("a"), "1\n2\n3\n").unwrap();
+        fs::remove_file(d.join("gone")).unwrap();
+        fs::write(d.join("staged.txt"), "p\nq\n").unwrap();
+        git(&d, &["add", "staged.txt"]).unwrap();
+        fs::write(d.join("untracked.txt"), "uno\ndos\ntres").unwrap();
+        fs::write(d.join("img.bin"), [0x89, b'P', b'N', b'G', 0, 1]).unwrap();
+
+        let st = status_files(&d).unwrap();
+        let find = |p: &str| st.iter().find(|c| c.path == p).unwrap();
+        assert_eq!((find("a").kind.as_str(), find("a").additions, find("a").deletions), ("Modified", 2, 0));
+        assert_eq!((find("gone").kind.as_str(), find("gone").additions, find("gone").deletions), ("Removed", 0, 2));
+        assert_eq!((find("staged.txt").kind.as_str(), find("staged.txt").additions, find("staged.txt").deletions), ("Added", 2, 0));
+        assert_eq!((find("untracked.txt").kind.as_str(), find("untracked.txt").additions, find("untracked.txt").deletions), ("Added", 3, 0));
+        assert_eq!((find("img.bin").kind.as_str(), find("img.bin").additions, find("img.bin").deletions), ("Added", 0, 0));
+        let _ = fs::remove_dir_all(&d);
+
+        // Repo recién iniciado (HEAD sin commits aún): staging + untracked + binario
+        let ub = std::env::temp_dir().join(format!("grove-git-sfc-ub-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&ub);
+        fs::create_dir_all(&ub).unwrap();
+        git(&ub, &["init", "-q", "-b", "main"]).unwrap();
+        fs::write(ub.join("s.txt"), "a\nb\n").unwrap();
+        git(&ub, &["add", "s.txt"]).unwrap();
+        fs::write(ub.join("u.txt"), "hola\n").unwrap();
+        fs::write(ub.join("b.bin"), [0, 1, 2]).unwrap();
+        let st = status_files(&ub).unwrap();
+        let find = |p: &str| st.iter().find(|c| c.path == p).unwrap();
+        assert_eq!((find("s.txt").additions, find("s.txt").deletions), (2, 0));
+        assert_eq!((find("u.txt").additions, find("u.txt").deletions), (1, 0));
+        assert_eq!((find("b.bin").additions, find("b.bin").deletions), (0, 0));
+        let _ = fs::remove_dir_all(&ub);
     }
 
     #[test]
@@ -1853,6 +1941,35 @@ mod tests {
     }
 }
 
+/// Devuelve `true` si la ruta corresponde a un archivo sensible cuyos diffs no deben enviarse a un LLM.
+fn is_sensitive_path(rel_path: &str) -> bool {
+    let Some(base) = Path::new(rel_path)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .or_else(|| rel_path.rsplit(['/', '\\']).next())
+    else {
+        return false;
+    };
+    let lower = base.to_ascii_lowercase();
+    if lower == ".env" || lower.starts_with(".env.") || lower.starts_with(".env-") || lower == ".envrc" {
+        let is_safe_template = [".example", ".sample", ".template", ".dist"]
+            .iter()
+            .any(|ext| lower.ends_with(ext));
+        return !is_safe_template;
+    }
+    if [".pem", ".key", ".p12", ".pfx", ".keystore", ".jks"]
+        .iter()
+        .any(|ext| lower.ends_with(ext))
+    {
+        return true;
+    }
+    if lower.starts_with("id_rsa") || lower.starts_with("id_ed25519") {
+        return true;
+    }
+    (lower.contains("firebase-adminsdk") && lower.ends_with(".json"))
+        || [".npmrc", ".netrc", ".pypirc", "credentials", "credentials.json"].contains(&lower.as_str())
+}
+
 /// Resumen de los cambios de `files` para pedirle a una IA un mensaje de commit, sin pasar de `budget` caracteres.
 /// Siempre lista todos los archivos con +/-; el diff solo entra de los más pequeños primero y recortado
 /// (lockfiles, binarios y minificados van solo en la lista). Lo que no cabe queda como "y otros N archivos".
@@ -1865,12 +1982,7 @@ pub fn ai_digest(path: &Path, files: &[String], budget: usize) -> Result<String>
         let d = file_diff(path, f).unwrap_or_default();
         let bin = d.contains("Binary files") || d.contains("GIT binary patch");
         // Secretos habituales: el diff saldría hacia un proveedor externo; solo van en la lista.
-        let name = f.rsplit('/').next().unwrap_or(f).to_ascii_lowercase();
-        let secret = name.starts_with(".env")
-            || name.starts_with("id_rsa")
-            || name.starts_with("id_ed25519")
-            || [".npmrc", ".netrc", ".pypirc", "credentials"].contains(&name.as_str())
-            || [".pem", ".key", ".p12", ".pfx", ".jks", ".keystore"].iter().any(|e| name.ends_with(e));
+        let secret = is_sensitive_path(f);
         let noisy = bin
             || secret
             || f.ends_with(".lock")
@@ -1939,6 +2051,43 @@ mod ai_digest_tests {
         assert!(out.len() < 4000 + 400, "len {}", out.len());
         assert!(out.contains("y otros 22 archivos"), "{out}");
         assert!(!out.contains("### a.lock"));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn digest_excluye_diffs_sensibles_y_permite_plantillas_env() {
+        let d = std::env::temp_dir().join(format!("grove-aidg-sec-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(d.join("keys")).unwrap();
+        std::fs::create_dir_all(d.join(".ssh")).unwrap();
+        git(&d, &["init", "-q"]).unwrap();
+        git(&d, &["config", "user.name", "Test"]).unwrap();
+        git(&d, &["config", "user.email", "test@example.com"]).unwrap();
+        git(&d, &["commit", "--allow-empty", "-qm", "init"]).unwrap();
+
+        let sensitive = [
+            (".env.production", "PROD_SECRET=leaked_env_prod\n"),
+            ("keys/app-firebase-adminsdk-123.json", "FIREBASE_LEAK=leaked_fb\n"),
+            ("credentials.json", "CRED_LEAK=leaked_cred\n"),
+            ("keys/cert.p12", "P12_LEAK=leaked_p12\n"),
+            ("keys/server.pem", "PEM_LEAK=leaked_pem\n"),
+            (".ssh/id_ed25519_work", "SSH_LEAK=leaked_ssh\n"),
+        ];
+        let mut files = Vec::new();
+        for (rel, body) in sensitive {
+            std::fs::write(d.join(rel), body).unwrap();
+            files.push(rel.to_string());
+        }
+        std::fs::write(d.join(".env.example"), "PUBLIC_KEY=placeholder_ok\n").unwrap();
+        files.push(".env.example".to_string());
+
+        let out = ai_digest(&d, &files, 8000).unwrap();
+        for (_, body) in sensitive {
+            let marker = body.trim().split('=').next_back().unwrap();
+            assert!(!out.contains(marker), "no debe filtrarse {marker} en:\n{out}");
+        }
+        assert!(out.contains("### .env.example"), "plantilla debe incluirse:\n{out}");
+        assert!(out.contains("placeholder_ok"));
         let _ = std::fs::remove_dir_all(&d);
     }
 }
@@ -2607,28 +2756,15 @@ pub fn compare(path: &Path, base: &str, other: &str) -> Result<Comparison> {
     let (behind, ahead) = (c.next().unwrap_or(0), c.next().unwrap_or(0));
     let status = git(path, &["-c", "core.quotepath=false", "diff", "--no-renames", "--name-status", "-z", "--end-of-options", &range])?;
     let stats = git(path, &["-c", "core.quotepath=false", "diff", "--no-renames", "--numstat", "-z", "--end-of-options", &range])?;
-    let nums: std::collections::HashMap<&str, (u32, u32)> = stats
-        .split('\0')
-        .filter_map(|r| {
-            let mut f = r.splitn(3, '\t');
-            let (a, d, p) = (f.next()?, f.next()?, f.next()?);
-            Some((p.trim_start_matches('\n'), (a.parse().unwrap_or(0), d.parse().unwrap_or(0))))
-        })
-        .collect();
+    let nums = parse_numstat(&stats);
     let mut files = Vec::new();
     let mut f = status.split('\0');
     while let (Some(st), Some(p)) = (f.next(), f.next()) {
         if st.is_empty() {
             continue;
         }
-        let kind = match st {
-            "A" => "Added",
-            "D" => "Removed",
-            "T" => "TypeChange",
-            _ => "Modified",
-        };
         let (additions, deletions) = nums.get(p).copied().unwrap_or((0, 0));
-        files.push(CmpFile { path: p.into(), kind: kind.into(), additions, deletions });
+        files.push(CmpFile { path: p.into(), kind: change_kind(st).into(), additions, deletions });
     }
     Ok(Comparison { ahead, behind, files })
 }

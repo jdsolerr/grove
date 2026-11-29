@@ -37,3 +37,4 @@ notify = "8"
 notify-debouncer-mini = "0.7.0"
 grove-github = { path = "../../crates/grove-github" }
 grove-ai = { path = "../../crates/grove-ai" }
+grove-dev = { path = "../../crates/grove-dev" }

@@ -25,6 +25,7 @@
     "security": {
       "csp": {
         "default-src": "'self' ipc: http://ipc.localhost",
+        "script-src": "'self'",
         "img-src": "'self' data: https://github.com https://*.githubusercontent.com",
         "style-src": "'self' 'unsafe-inline'",
         "object-src": "'none'",
@@ -32,6 +33,7 @@
       },
       "devCsp": {
         "default-src": "'self' ipc: http://ipc.localhost ws://localhost:1420",
+        "script-src": "'self'",
         "img-src": "'self' data: https://github.com https://*.githubusercontent.com",
         "style-src": "'self' 'unsafe-inline'",
         "object-src": "'none'",
