@@ -3,7 +3,7 @@ import { Icon } from "../icons";
 import { type DevLogLine, type DevRunInfo, type DevTask, type EnvReport, shortLocalUrl } from "./devTypes";
 
 const stackLabel = (s: string) =>
-  s === "node" ? "Node.js" : s === "rust" ? "Rust" : s === "python" ? "Python" : s === "deno" ? "Deno" : s;
+  s === "node" ? "Node.js" : s === "rust" ? "Rust" : s === "python" ? "Python" : s === "deno" ? "Deno" : s === "make" ? "Make" : s === "shell" ? "Shell" : s;
 
 export interface DevSidebarProps {
   worktree: string;
@@ -273,6 +273,34 @@ export function DevPanel(props: DevPanelProps) {
   let consoleEndRef: HTMLDivElement | undefined;
   let consoleBoxRef: HTMLDivElement | undefined;
   const [copied, setCopied] = createSignal(false);
+  // Preferencias de tareas por worktree (fijadas en orden, ocultas, secciones plegadas): solo UI, en localStorage.
+  type Prefs = { pins: string[]; hidden: string[]; closed: string[] };
+  const prefKey = () => `grove.tasks:${props.worktree}`;
+  const loadPrefs = (): Prefs => {
+    try { return { pins: [], hidden: [], closed: ["hidden"], ...JSON.parse(localStorage.getItem(prefKey()) ?? "{}") }; }
+    catch { return { pins: [], hidden: [], closed: ["hidden"] }; }
+  };
+  const [prefs, setPrefs] = createSignal(loadPrefs());
+  createEffect(() => { props.worktree; setPrefs(loadPrefs()); });
+  const save = (n: Prefs) => { localStorage.setItem(prefKey(), JSON.stringify(n)); setPrefs(n); };
+  const toggle = (k: "pins" | "hidden" | "closed", id: string) => {
+    const p = prefs();
+    const list = p[k].includes(id) ? p[k].filter((x) => x !== id) : [...p[k], id];
+    // Fijar y ocultar son excluyentes.
+    save({ ...p, [k]: list, ...(k === "pins" ? { hidden: p.hidden.filter((x) => x !== id) } : k === "hidden" ? { pins: p.pins.filter((x) => x !== id) } : {}) });
+  };
+  const tasks = () => props.report?.tasks ?? [];
+  const pinned = () => prefs().pins.map((id) => tasks().find((t) => t.id === id)).filter((t): t is DevTask => !!t);
+  const hiddenTasks = () => tasks().filter((t) => prefs().hidden.includes(t.id));
+  const others = () => tasks().filter((t) => !prefs().pins.includes(t.id) && !prefs().hidden.includes(t.id));
+  // Arrastrar un fijado sobre otro cambia el orden.
+  let dragId: string | undefined;
+  const dropOn = (target: string) => {
+    if (!dragId || dragId === target) return;
+    const pins = prefs().pins.filter((x) => x !== dragId);
+    pins.splice(pins.indexOf(target), 0, dragId);
+    save({ ...prefs(), pins });
+  };
 
   const runsForTask = (taskId: string) => props.runs.filter((r) => r.task_id === taskId);
   const allUrls = () => {
@@ -313,6 +341,73 @@ export function DevPanel(props: DevPanelProps) {
       /* sin acceso al portapapeles */
     }
   }
+
+  const TaskChip = (t: DevTask) => {
+                const active = () => runsForTask(t.id);
+                const isRunning = () => active().length > 0;
+                const isStarting = () => props.startingTaskId === t.id;
+                return (
+                  <div class="dev-task-chip" classList={{ running: isRunning(), pinned: prefs().pins.includes(t.id) }} title={t.command_preview}
+                    draggable={prefs().pins.includes(t.id)}
+                    onDragStart={() => (dragId = t.id)}
+                    onDragOver={(e) => prefs().pins.includes(t.id) && e.preventDefault()}
+                    onDrop={() => dropOn(t.id)}>
+                    <button
+                      type="button"
+                      class="dev-task-run"
+                      disabled={props.trusted !== true || isStarting()}
+                      onClick={() => props.onStartTask(t)}
+                      title={
+                        props.trusted !== true
+                          ? "Confía primero en este repositorio"
+                          : `Ejecutar ${t.command_preview}`
+                      }
+                    >
+                      <span class="dev-task-dot" classList={{ on: isRunning() }}>
+                        <Show when={isRunning()} fallback={<Icon name="play" size={11} />}>
+                          <span class="dev-live-dot" />
+                        </Show>
+                      </span>
+                      <span class="dev-task-label">{t.label}</span>
+                      <small class="dev-task-stack">{stackLabel(t.stack)}</small>
+                    </button>
+
+                    <span class="dev-task-acts">
+                      <button type="button" class="dev-task-act" classList={{ on: prefs().pins.includes(t.id) }}
+                        title={prefs().pins.includes(t.id) ? "Quitar de fijados" : "Fijar arriba (arrastra los fijados para ordenarlos)"}
+                        onClick={() => toggle("pins", t.id)}><Icon name="pin" size={12} /></button>
+                      <button type="button" class="dev-task-act"
+                        title={prefs().hidden.includes(t.id) ? "Volver a mostrar" : "Ocultar"}
+                        onClick={() => toggle("hidden", t.id)}><Icon name={prefs().hidden.includes(t.id) ? "eye" : "eyeOff"} size={12} /></button>
+                    </span>
+                    <Show when={isRunning()}>
+                      <button
+                        type="button"
+                        class="dev-task-stop"
+                        title={`Detener ${t.label}`}
+                        onClick={() => props.onStopTask(active()[active().length - 1].run_id)}
+                      >
+                        <Icon name="square" size={11} />
+                      </button>
+                    </Show>
+                  </div>
+                );
+              };
+
+  const Section = (q: { id: string; title: string; items: DevTask[] }) => (
+    <Show when={q.items.length > 0}>
+      <button type="button" class="dev-task-sub" classList={{ shut: prefs().closed.includes(q.id) }} onClick={() => toggle("closed", q.id)}>
+        <Icon name="triangleDown" size={13} />
+        <span>{q.title}</span>
+        <b>{q.items.length}</b>
+      </button>
+      <Show when={!prefs().closed.includes(q.id)}>
+        <div class="dev-task-grid">
+          <For each={q.items}>{TaskChip}</For>
+        </div>
+      </Show>
+    </Show>
+  );
 
   return (
     <div class="dev-main">
@@ -380,53 +475,13 @@ export function DevPanel(props: DevPanelProps) {
             <p class="dev-muted-note">
               {props.loading
                 ? "Buscando scripts disponibles…"
-                : "No se detectaron scripts ejecutables (package.json, Cargo.toml o uv.lock)."}
+                : "No se detectaron scripts ejecutables (package.json, Cargo.toml, uv.lock, Makefile o scripts/*.sh)."}
             </p>
           }
         >
-          <div class="dev-task-grid">
-            <For each={props.report?.tasks ?? []}>
-              {(t) => {
-                const active = () => runsForTask(t.id);
-                const isRunning = () => active().length > 0;
-                const isStarting = () => props.startingTaskId === t.id;
-                return (
-                  <div class="dev-task-chip" classList={{ running: isRunning() }} title={t.command_preview}>
-                    <button
-                      type="button"
-                      class="dev-task-run"
-                      disabled={props.trusted !== true || isStarting()}
-                      onClick={() => props.onStartTask(t)}
-                      title={
-                        props.trusted !== true
-                          ? "Confía primero en este repositorio"
-                          : `Ejecutar ${t.command_preview}`
-                      }
-                    >
-                      <span class="dev-task-dot" classList={{ on: isRunning() }}>
-                        <Show when={isRunning()} fallback={<Icon name="play" size={11} />}>
-                          <span class="dev-live-dot" />
-                        </Show>
-                      </span>
-                      <span class="dev-task-label">{t.label}</span>
-                      <small class="dev-task-stack">{stackLabel(t.stack)}</small>
-                    </button>
-
-                    <Show when={isRunning()}>
-                      <button
-                        type="button"
-                        class="dev-task-stop"
-                        title={`Detener ${t.label}`}
-                        onClick={() => props.onStopTask(active()[active().length - 1].run_id)}
-                      >
-                        <Icon name="square" size={11} />
-                      </button>
-                    </Show>
-                  </div>
-                );
-              }}
-            </For>
-          </div>
+          <Section id="pins" title="Fijados" items={pinned()} />
+          <Section id="all" title="Scripts" items={others()} />
+          <Section id="hidden" title="Ocultos" items={hiddenTasks()} />
         </Show>
       </section>
 

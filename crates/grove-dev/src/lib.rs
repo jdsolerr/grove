@@ -527,6 +527,67 @@ fn inspect_rust(
     }))
 }
 
+/// Objetivos de `Makefile` y scripts ejecutables `scripts/*.sh` en la raíz (típico de backends).
+/// shortcut: solo la raíz del worktree y solo Unix (bit de ejecución), subir de nivel si hay monorepos.
+fn inspect_make_and_shell(worktree_canon: &Path, stacks: &mut Vec<String>, tasks: &mut Vec<DevTask>) -> Result<()> {
+    const MAX_ENTRIES: usize = 100;
+    let mut seen = HashSet::new();
+    if let Some(mk) = resolve_regular_file_inside(worktree_canon, &worktree_canon.join("Makefile"))?
+        && let Some(text) = read_bounded_utf8(&mk, MAX_MANIFEST_BYTES)?
+    {
+        for line in text.lines() {
+            // `name:` sin tabulación inicial; se descartan `:=`, reglas patrón (`%`) y especiales (`.PHONY`).
+            let Some((name, rest)) = line.split_once(':') else { continue };
+            if rest.starts_with('=') || name.starts_with('.') || !is_safe_script_name(name) || !seen.insert(name.to_string()) {
+                continue;
+            }
+            if seen.len() > MAX_ENTRIES {
+                break;
+            }
+            tasks.push(DevTask {
+                id: format!("make:{name}"),
+                label: format!("make {name}"),
+                stack: "make".to_string(),
+                command_preview: format!("make {name}"),
+            });
+        }
+        if !seen.is_empty() {
+            stacks.push("make".to_string());
+        }
+    }
+
+    #[cfg(unix)]
+    if let Ok(rd) = std::fs::read_dir(worktree_canon.join("scripts")) {
+        use std::os::unix::fs::PermissionsExt;
+        let mut names: Vec<String> = rd
+            .filter_map(|e| e.ok())
+            .filter_map(|e| e.file_name().into_string().ok())
+            .filter(|n| n.ends_with(".sh") && is_safe_script_name(n))
+            .filter(|n| {
+                resolve_regular_file_inside(worktree_canon, &worktree_canon.join("scripts").join(n))
+                    .ok()
+                    .flatten()
+                    .and_then(|f| std::fs::metadata(f).ok())
+                    .is_some_and(|m| m.permissions().mode() & 0o111 != 0)
+            })
+            .collect();
+        names.sort();
+        names.truncate(MAX_ENTRIES);
+        if !names.is_empty() {
+            stacks.push("shell".to_string());
+        }
+        for n in names {
+            tasks.push(DevTask {
+                id: format!("sh:{n}"),
+                label: format!("scripts/{n}"),
+                stack: "shell".to_string(),
+                command_preview: format!("./scripts/{n}"),
+            });
+        }
+    }
+    Ok(())
+}
+
 fn inspect_python(
     worktree_canon: &Path,
     stacks: &mut Vec<String>,
@@ -573,6 +634,7 @@ pub fn inspect(worktree: &Path) -> Result<EnvReport> {
     let node = inspect_node_and_deno(&worktree_canon, &mut stacks, &mut tasks)?;
     let rust = inspect_rust(&worktree_canon, &mut stacks, &mut tasks)?;
     let python = inspect_python(&worktree_canon, &mut stacks, &mut tasks)?;
+    inspect_make_and_shell(&worktree_canon, &mut stacks, &mut tasks)?;
     let env = inspect_env_status(&worktree_canon)?;
 
     Ok(EnvReport {
@@ -891,6 +953,36 @@ fn resolve_task_command(worktree: &Path, task_id: &str) -> Result<(EnvReport, Re
                 label: "uv sync".to_string(),
                 program: "uv".to_string(),
                 args: vec!["sync".to_string()],
+            },
+        ));
+    }
+
+    if let Some(target) = task_id.strip_prefix("make:") {
+        if !is_safe_script_name(target) || !report.tasks.iter().any(|t| t.id == task_id) {
+            bail!("objetivo make no autorizado o inexistente: {target}");
+        }
+        return Ok((
+            report,
+            ResolvedCommand {
+                label: format!("make {target}"),
+                program: "make".to_string(),
+                args: vec![target.to_string()],
+            },
+        ));
+    }
+
+    if let Some(name) = task_id.strip_prefix("sh:") {
+        if !is_safe_script_name(name) || !report.tasks.iter().any(|t| t.id == task_id) {
+            bail!("script no autorizado o inexistente: {name}");
+        }
+        // Ruta absoluta dentro del worktree ya validado por `inspect` (sin symlinks que escapen).
+        let path = Path::new(&report.worktree).join("scripts").join(name);
+        return Ok((
+            report,
+            ResolvedCommand {
+                label: format!("scripts/{name}"),
+                program: path.to_string_lossy().into_owned(),
+                args: vec![],
             },
         ));
     }
@@ -1415,6 +1507,19 @@ mod tests {
         assert_eq!(dr.node.unwrap().manager, "deno");
         assert!(dr.tasks.iter().any(|t| t.id == "task:start"));
         assert!(!dr.tasks.iter().any(|t| t.id.contains("bad")));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn inspect_detecta_makefile_y_scripts_ejecutables() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = TempDir::new("make_sh");
+        dir.write("Makefile", ".PHONY: up\nup: db\n\techo hi\nVAR := x\n%.o: %.c\ntest-auth:\n");
+        dir.write("scripts/a.sh", "#!/bin/sh\n");
+        dir.write("scripts/noexec.sh", "#!/bin/sh\n");
+        std::fs::set_permissions(dir.path.join("scripts/a.sh"), std::fs::Permissions::from_mode(0o755)).unwrap();
+        let ids: Vec<_> = inspect(&dir.path).unwrap().tasks.into_iter().map(|t| t.id).collect();
+        assert_eq!(ids, ["make:up", "make:test-auth", "sh:a.sh"]);
     }
 
     #[test]

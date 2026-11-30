@@ -111,13 +111,16 @@ pub enum FileAction {
     Default,
 }
 
+#[cfg_attr(not(windows), allow(dead_code))]
 fn is_blocked_windows_executable(path: &Path) -> bool {
     const BLOCKED: &[&str] = &["exe", "bat", "cmd", "vbs", "ps1", "com", "scr", "hta", "msi"];
-    let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
+    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
         return false;
     };
-    let ext = ext.trim_end_matches(['.', ' ']).to_ascii_lowercase();
-    BLOCKED.contains(&ext.as_str())
+    // Windows ignora puntos/espacios finales: "evil.cmd." se ejecuta como "evil.cmd".
+    let name = name.trim_end_matches(['.', ' ']);
+    name.rsplit_once('.')
+        .is_some_and(|(_, ext)| BLOCKED.contains(&ext.to_ascii_lowercase().as_str()))
 }
 
 /// Acciones sobre un archivo del repo (menú contextual de Cambios).

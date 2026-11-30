@@ -1,3 +1,6 @@
+import { Combo } from "./components/Combo";
+import { Select } from "./components/Select";
+import { DatePicker } from "./components/DatePicker";
 import { createEffect, createMemo, createResource, createSignal, For, on, onCleanup, Show } from "solid-js";
 import { open } from "@tauri-apps/plugin-dialog";
 import { openUrl } from "@tauri-apps/plugin-opener";
@@ -863,7 +866,7 @@ export default function App() {
       let behind = false;
       if (k === "push" && !force) { setFetched(await commands.fetch(cur()!)); behind = !!(await commands.syncState(cur()!)).behind; }
       if (behind) quietUntil = Date.now() + 2500;
-      else if (k === "pull") await commands.pull(cur()!);
+      else if (k === "pull") await runPull();
       else if (k === "push") { await commands.push(cur()!, force); offerPr(); }
       else setFetched(await commands.fetch(cur()!));
       if (k !== "fetch") { setFetched(await commands.lastFetched(cur()!)); refetch(); refHistory(); refBranch(); }
@@ -876,9 +879,50 @@ export default function App() {
     }
     setFetching(false); setProg(undefined); refSync();
   }
+  // Pull con cambios sin commitear: en vez de un error, un diálogo con las salidas (commit con IA, commit o stash).
+  const DIRTY = /overwritten|local changes|unstaged|uncommitted|commit or stash|stash them/i;
+  type PullDlg = { step: "choose" | "form" | "info"; note?: string; busy?: boolean };
+  const [pullDlg, setPullDlg] = createSignal<PullDlg>();
+  const [pdSummary, setPdSummary] = createSignal("");
+  const [pdBody, setPdBody] = createSignal("");
+  /** `true` si se hizo el pull; `false` si abrió el diálogo por cambios locales. */
+  async function runPull() {
+    try { await commands.pull(cur()!); return true; }
+    catch (e) {
+      if ((changes()?.length ?? 0) > 0 && DIRTY.test(String(e))) { setPdSummary(""); setPdBody(""); setPullDlg({ step: "choose" }); return false; }
+      throw e;
+    }
+  }
+  const pullRefresh = async () => { try { setFetched(await commands.lastFetched(cur()!)); } catch { /* sin fetch registrado */ } refetch(); refHistory(); refBranch(); refSync(); refStash(); };
+  async function commitAllAndPull(summary: string, body: string) {
+    try {
+      await commands.commit(cur()!, (changes() ?? []).map((c) => ({ file: c.path, lines: null })), summary, body, false);
+      await commands.pull(cur()!);
+      setPullDlg(undefined);
+    } catch (e) { setPullDlg(undefined); setErr(String(e)); }
+    await pullRefresh();
+  }
+  async function pullCommitAi() {
+    setPullDlg({ step: "choose", busy: true });
+    let m;
+    try { m = await commands.aiCommitMessage(cur()!, (changes() ?? []).map((c) => c.path)); }
+    catch { setPdSummary(""); setPdBody(""); setPullDlg({ step: "form", note: "La IA no pudo redactar el mensaje esta vez. Escribe el título y la descripción para continuar." }); return; }
+    await commitAllAndPull(m.summary, m.body);
+  }
+  async function pullStash() {
+    setPullDlg({ step: "choose", busy: true });
+    try { await commands.stashPush(cur()!, "Antes de traer cambios de origin"); await commands.pull(cur()!); }
+    catch (e) {
+      try { await commands.stashOp(cur()!, 0, "pop"); } catch { /* quedan guardados en el stash */ }
+      setPullDlg(undefined); setErr(String(e)); await pullRefresh(); return;
+    }
+    try { await commands.stashOp(cur()!, 0, "pop"); setPullDlg(undefined); }
+    catch { setPullDlg({ step: "info", note: "Ya trajimos lo nuevo de origin. Tus cambios siguen guardados en el stash porque chocan con lo traído: aplícalos desde Stash cuando quieras." }); }
+    await pullRefresh();
+  }
   async function pullThenClose() {
     setRejected(false); setFetching(true); setProg(undefined); setErr("");
-    try { await commands.pull(cur()!); refetch(); refHistory(); refBranch(); } catch (e) { setErr(String(e)); }
+    try { if (await runPull()) { refetch(); refHistory(); refBranch(); } } catch (e) { setErr(String(e)); }
     setFetching(false); setProg(undefined); refSync();
   }
   // ---- Pull Requests ----
@@ -1175,7 +1219,7 @@ export default function App() {
       e.list.push(r);
       g.set(k, e);
     }
-    if (!filter()) for (const n of knownGroups()) if (!g.has(n)) g.set(n, { custom: true, list: [] });
+    if (!filter() && !onlyNews()) for (const n of knownGroups()) if (!g.has(n)) g.set(n, { custom: true, list: [] });
     // grupos propios primero, luego dueños del remoto, "Otros" al final
     const rank = ([k, v]: [string, { custom: boolean }]) => (v.custom ? 0 : k === "Otros" ? 2 : 1);
     const sorted = [...g.entries()].sort((a, b) => rank(a) - rank(b) || a[0].localeCompare(b[0]));
@@ -1610,6 +1654,49 @@ export default function App() {
         </div>
       </Show>
 
+      <Show when={pullDlg()}>
+        {(d) => (<>
+          <div class="scrim dim" onClick={() => !d().busy && setPullDlg(undefined)} />
+          <div class="dialog">
+            <Show when={d().step === "choose"}>
+              <h2>Tienes cambios sin guardar</h2>
+              <p>Para traer lo nuevo de origin sin perder nada, elige qué hacer con tus cambios.</p>
+              <Show when={secretFindings().length > 0}><p class="hint">Hay posibles secretos en tus cambios: revísalos antes de commitear. El stash sí está disponible.</p></Show>
+              <Show when={aiOn()}>
+                <label class="opt" classList={{ off: d().busy || secretFindings().length > 0 }} onClick={() => !d().busy && !secretFindings().length && pullCommitAi()}>
+                  <b>Commitear con IA y traer</b>
+                  <small>{d().busy ? "Redactando el commit y trayendo cambios…" : "La IA redacta el mensaje (envía el diff al proveedor configurado) y se hace el pull."}</small>
+                </label>
+              </Show>
+              <label class="opt" classList={{ off: d().busy || secretFindings().length > 0 }} onClick={() => !d().busy && !secretFindings().length && setPullDlg({ step: "form" })}>
+                <b>Commitear</b>
+                <small>Escribes título y descripción, se commitea y se hace el pull.</small>
+              </label>
+              <label class="opt" classList={{ off: d().busy }} onClick={() => !d().busy && pullStash()}>
+                <b>Guardar en un stash y traer</b>
+                <small>Se apartan tus cambios, se hace el pull y se reaplican. No se pierde nada.</small>
+              </label>
+              <div class="foot"><button class="btn" disabled={d().busy} onClick={() => setPullDlg(undefined)}>Cancelar</button></div>
+            </Show>
+            <Show when={d().step === "form"}>
+              <h2>Commitear y traer cambios</h2>
+              <Show when={d().note}><p>{d().note}</p></Show>
+              <label class="lbl">Título<div class="fsearch"><input ref={focusOnMount} placeholder="Resumen (obligatorio)" value={pdSummary()} disabled={d().busy} onInput={(e) => setPdSummary(e.currentTarget.value)} /></div></label>
+              <label class="lbl">Descripción<textarea class="field desc" rows="4" placeholder="Opcional" value={pdBody()} disabled={d().busy} onInput={(e) => setPdBody(e.currentTarget.value)} /></label>
+              <div class="foot">
+                <button class="btn" disabled={d().busy} onClick={() => setPullDlg({ step: "choose" })}>Atrás</button>
+                <button class="btn primary" disabled={d().busy || !pdSummary().trim()} onClick={() => { setPullDlg({ step: "form", busy: true }); commitAllAndPull(pdSummary().trim(), pdBody()); }}>Commitear y traer</button>
+              </div>
+            </Show>
+            <Show when={d().step === "info"}>
+              <h2>Listo, con un detalle</h2>
+              <p>{d().note}</p>
+              <div class="foot"><button class="btn primary" onClick={() => setPullDlg(undefined)}>Entendido</button></div>
+            </Show>
+          </div>
+        </>)}
+      </Show>
+
       <Show when={blocked()}>
         <div class="scrim dim" onClick={() => setBlocked(undefined)} />
         <div class="dialog">
@@ -1706,9 +1793,7 @@ export default function App() {
           <h2>Nuevo Pull Request</h2>
           <p class="branch-flow"><Icon name="gitBranch" size={13} /><span>{branch()}</span><span>→</span><span>{npBase() || "…"}</span></p>
           <label class="lbl">Rama base
-            <select class="sel" value={npBase()} onChange={(e) => setNpBase(e.currentTarget.value)}>
-              <For each={[...new Set([defBranch() ?? "", ...npBaseOpts()].filter(Boolean))]}>{(b) => <option value={b} selected={b === npBase()}>{b}</option>}</For>
-            </select>
+            <Select block value={npBase()} onChange={setNpBase} options={[...new Set([defBranch() ?? "", ...npBaseOpts()].filter(Boolean))].map((b) => ({ value: b, label: b }))} />
           </label>
           <label class="lbl">Título<div class="fsearch"><input ref={focusOnMount} value={npTitle()} onInput={(e) => setNpTitle(e.currentTarget.value)} /></div></label>
           <label class="lbl">Descripción<textarea class="ta" rows="5" placeholder="Qué cambia y por qué (opcional)" value={npBody()} onInput={(e) => setNpBody(e.currentTarget.value)} /></label>
@@ -1732,10 +1817,7 @@ export default function App() {
                 <h2>Configuración de IA</h2>
                 <p>Redacta el mensaje de commit con el diff de los archivos marcados. Sirve cualquier API compatible con OpenAI.</p>
                 <label class="lbl">Proveedor
-                  <select class="sel" value={prov()?.name ?? ""} onChange={(e) => { const p = AI_PROVIDERS.find((x) => x.name === e.currentTarget.value); setAiDlg({ ...d(), base: p?.base ?? "", model: p?.model ?? d().model }); }}>
-                    <For each={AI_PROVIDERS}>{(p) => <option value={p.name}>{p.name}</option>}</For>
-                    <option value="">Personalizado</option>
-                  </select>
+                  <Select block value={prov()?.name ?? ""} onChange={(v) => { const p = AI_PROVIDERS.find((x) => x.name === v); setAiDlg({ ...d(), base: p?.base ?? "", model: p?.model ?? d().model }); }} options={[...AI_PROVIDERS.map((p) => ({ value: p.name, label: p.name })), { value: "", label: "Personalizado" }]} />
                 </label>
                 <label class="lbl">URL de la API<div class="fsearch"><input placeholder="https://…/v1" value={d().base} onInput={(e) => setAiDlg({ ...d(), base: e.currentTarget.value })} /></div></label>
                 <label class="lbl">Modelo<div class="fsearch"><input placeholder="Nombre del modelo" value={d().model} onInput={(e) => setAiDlg({ ...d(), model: e.currentTarget.value })} /></div></label>
@@ -1763,9 +1845,8 @@ export default function App() {
               <p class="mono ellip" title={e().path}>{e().path}</p>
               <label class="lbl">Alias<div class="fsearch"><input ref={focusOnMount} placeholder={label(e().path)} value={e().alias} onInput={(ev) => setEditRepo({ ...e(), alias: ev.currentTarget.value })} /></div></label>
               <label class="lbl">Grupo
-                <div class="fsearch"><input list="groups-dl" placeholder="Ej. Ascend (vacío = agrupar por dueño del remoto)" value={e().group} onInput={(ev) => setEditRepo({ ...e(), group: ev.currentTarget.value })} /></div>
+                <div class="fsearch"><Combo placeholder="Ej. Ascend (vacío = agrupar por dueño del remoto)" value={e().group} options={knownGroups()} onInput={(v) => setEditRepo({ ...e(), group: v })} /></div>
               </label>
-              <datalist id="groups-dl"><For each={knownGroups()}>{(g) => <option value={g} />}</For></datalist>
               <Show when={name(dirname(e().path)) && name(dirname(e().path)) !== e().group}>
                 <p><button class="btn sm" onClick={() => setEditRepo({ ...e(), group: name(dirname(e().path)) })}>Usar la carpeta «{name(dirname(e().path))}»</button></p>
               </Show>
@@ -1873,10 +1954,7 @@ export default function App() {
           <p>Otra carpeta con su propia rama del mismo repositorio, para trabajar en paralelo sin cambiar de rama.</p>
           <div class="ftabs"><span classList={{ on: wtNew() }} onClick={() => setWtNew(true)}>Rama nueva</span><span classList={{ on: !wtNew() }} onClick={() => setWtNew(false)}>Rama existente</span></div>
           <Show when={wtNew()} fallback={
-            <select class="sel" value={wtBranch()} onChange={(e) => setWtBranch(e.currentTarget.value)}>
-              <option value="">Elige una rama…</option>
-              <For each={(wtBranches() ?? []).filter((b) => b.name !== branch())}>{(b) => <option value={b.name}>{b.name}</option>}</For>
-            </select>
+            <Select block value={wtBranch()} onChange={setWtBranch} options={[{ value: "", label: "Elige una rama…" }, ...(wtBranches() ?? []).filter((b) => b.name !== branch()).map((b) => ({ value: b.name, label: b.name }))]} />
           }>
             <div class="fsearch"><Icon name="gitBranch" /><input placeholder="Nombre de la rama nueva" value={wtBranch()} onInput={(e) => setWtBranch(e.currentTarget.value)} /></div>
           </Show>
@@ -1972,9 +2050,9 @@ export default function App() {
         <div class="dialog compare" role="dialog" aria-label="Comparar ramas">
           <div class="helphead"><h2>Comparar ramas</h2><button class="x" title="Cerrar" onClick={() => setCmpOpen(false)}><Icon name="x" size={16} /></button></div>
           <div class="cmpsel">
-            <label>Base<select value={cmpBase()} onChange={(e) => setCmpBase(e.currentTarget.value)}><For each={cmpBranches() ?? []}>{(b) => <option value={b.name} selected={b.name === cmpBase()}>{b.name}</option>}</For></select></label>
+            <label>Base<Select block value={cmpBase()} onChange={setCmpBase} options={(cmpBranches() ?? []).map((b) => ({ value: b.name, label: b.name }))} /></label>
             <Icon name="gitMerge" size={16} />
-            <label>Comparar con<select value={cmpOther()} onChange={(e) => setCmpOther(e.currentTarget.value)}><option value="">Elige una rama…</option><For each={(cmpBranches() ?? []).filter((b) => b.name !== cmpBase())}>{(b) => <option value={b.name} selected={b.name === cmpOther()}>{b.name}</option>}</For></select></label>
+            <label>Comparar con<Select block value={cmpOther()} onChange={setCmpOther} options={[{ value: "", label: "Elige una rama…" }, ...(cmpBranches() ?? []).filter((b) => b.name !== cmpBase()).map((b) => ({ value: b.name, label: b.name }))]} /></label>
           </div>
           <Show when={cmp()} keyed fallback={<p class="muted cmpempty">{cmp.loading ? "Comparando…" : "Elige la rama con la que comparar. Verás qué cambia respecto a la base, como en un Pull Request."}</p>}>
             {(c) => (<>
@@ -2301,12 +2379,13 @@ export default function App() {
                 </div>
                 <div class="cmsg">
                   <Avatar name={ident()?.[0] || ident()?.[1] || "?"} email={ident()?.[1]} src={ghUser()?.avatar_url} />
-                  <input class="field" placeholder={autoSummary() || "Resumen (obligatorio)"} value={summary()} onInput={(e) => { setSummary(e.currentTarget.value); setJustCommitted(undefined); }} />
+                  <input class="field" classList={{ writing: aiBusy() }} placeholder={aiBusy() ? "La IA está escribiendo…" : autoSummary() || "Resumen (obligatorio)"} value={summary()} onInput={(e) => { setSummary(e.currentTarget.value); setJustCommitted(undefined); }} />
                 </div>
                 <textarea
                   class="field desc"
+                  classList={{ writing: aiBusy() }}
                   rows="5"
-                  placeholder="Descripción extendida del commit (opcional): contexto, decisiones o issues (#142)..."
+                  placeholder={aiBusy() ? "" : "Descripción extendida del commit (opcional): contexto, decisiones o issues (#142)..."}
                   value={body()}
                   onInput={(e) => setBody(e.currentTarget.value)}
                 />
@@ -2322,8 +2401,8 @@ export default function App() {
                     <span>{aiBusy() ? "Redactando…" : "Sugerir con IA"}</span>
                   </button>
                   <button class="ibtn ai-cfg" onClick={openAiDlg} title="Configuración de IA"><Icon name="settings" size={15} /></button>
-                  <button class="btn primary grow" disabled={!finalSummary() || (!included().length && !amend()) || committing()} onClick={doCommit}>
-                    {committing() ? "Haciendo commit…" : amend() ? <>Actualizar último commit en <b>{branch() ?? "…"}</b></> : <>Hacer commit a <b>{branch() ?? "…"}</b></>}
+                  <button class="btn primary grow commitbtn" title={`${amend() ? "Actualizar último commit" : "Hacer commit"} en ${branch() ?? "…"}`} disabled={!finalSummary() || (!included().length && !amend()) || committing()} onClick={doCommit}>
+                    {committing() ? "Haciendo commit…" : amend() ? "Actualizar último" : "Hacer commit"}
                   </button>
                 </div>
               </div>
@@ -2347,21 +2426,15 @@ export default function App() {
               <div class="hfilter">
                 <div class="hrev">
                   <Icon name="gitBranch" size={14} />
-                  <select value={fRev()} onChange={(e) => setFRev(e.currentTarget.value)} title="Ver el historial de otra rama (para hacer cherry-pick de sus commits)">
-                    <option value="">Historial de «{branch()}» (actual)</option>
-                    <For each={(histBranches() ?? []).filter((b) => b.name !== branch())}>{(b) => <option value={b.name}>{b.name}</option>}</For>
-                  </select>
+                  <Select value={fRev()} onChange={setFRev} title="Ver el historial de otra rama (para hacer cherry-pick de sus commits)" options={[{ value: "", label: `Historial de «${branch()}» (actual)` }, ...(histBranches() ?? []).filter((b) => b.name !== branch()).map((b) => ({ value: b.name, label: b.name }))]} />
                   <button class="btn sm" title="Ver todos los sitios donde ha estado HEAD y recuperar commits perdidos" onClick={() => setReflogOpen(true)}>Recuperar…</button>
                   <Show when={fRev()}><label class="opt-check inline" title={`Oculta lo que «${branch()}» ya contiene`}><input type="checkbox" checked={fOnlyNew()} onChange={(e) => setFOnlyNew(e.currentTarget.checked)} /> Solo lo que falta en «{branch()}»</label></Show>
                 </div>
                 <div class="fsearch hsearch"><Icon name="search" /><input placeholder="Buscar en los mensajes" value={fSearch()} onInput={(e) => onSearch(e.currentTarget.value)} /></div>
                 <Show when={fFile()}><span class="chip" title={fFile()}><Icon name="history" size={12} /><span class="ellip">{fFile().split("/").pop()}</span><button class="x" title="Quitar el filtro de archivo" onClick={() => setFFile("")}><Icon name="x" size={12} /></button></span></Show>
-                <select value={fAuthor()} onChange={(e) => setFAuthor(e.currentTarget.value)} title="Filtrar por colaborador">
-                  <option value="">Todos los colaboradores</option>
-                  <For each={authors() ?? []}>{(a) => <option value={a.email}>{a.name} ({a.commits})</option>}</For>
-                </select>
-                <input type="date" value={fSince()} max={fUntil() || undefined} onChange={(e) => setFSince(e.currentTarget.value)} title="Desde" />
-                <input type="date" value={fUntil()} min={fSince() || undefined} onChange={(e) => setFUntil(e.currentTarget.value)} title="Hasta" />
+                <Select value={fAuthor()} onChange={setFAuthor} title="Filtrar por colaborador" options={[{ value: "", label: "Todos los colaboradores" }, ...(authors() ?? []).map((a) => ({ value: a.email, label: `${a.name} (${a.commits})` }))]} />
+                <DatePicker value={fSince()} max={fUntil() || undefined} placeholder="Desde" onChange={setFSince} />
+                <DatePicker value={fUntil()} min={fSince() || undefined} placeholder="Hasta" onChange={setFUntil} />
                 <Show when={filtered()}><button class="x" title="Quitar filtros" onClick={clearFilters}><Icon name="x" size={14} /></button></Show>
               </div>
               <Show when={fRev()}><div class="histhint"><Icon name="cherry" size={14} /><span>Viendo «{fRev()}». Clic derecho en un commit y <b>Cherry-pick</b> para copiarlo a «{branch()}».</span></div></Show>
@@ -2506,9 +2579,7 @@ export default function App() {
                         <button class="btn primary" disabled={prBusy()} title="Descarga el PR (también de forks) y cambia a la rama pr-N" onClick={() => prCheckout(d.pr.number)}>Hacer checkout</button>
                         <Show when={d.pr.state === "open"}>
                           <span class="mrow">
-                            <select value={mergeMethod()} onChange={(e) => setMergeMethod(e.currentTarget.value as "merge" | "squash" | "rebase")}>
-                              <option value="merge">Merge commit</option><option value="squash">Squash</option><option value="rebase">Rebase</option>
-                            </select>
+                            <Select value={mergeMethod()} onChange={(v) => setMergeMethod(v as "merge" | "squash" | "rebase")} options={[{ value: "merge", label: "Merge commit" }, { value: "squash", label: "Squash" }, { value: "rebase", label: "Rebase" }]} />
                             <Show when={mergeAsk()} fallback={<button class="btn" disabled={prBusy() || d.mergeable === false} onClick={() => { setCloseAsk(false); setMergeAsk(true); }}>Fusionar</button>}>
                               <button class="btn primary" disabled={prBusy()} onClick={() => prMerge(d.pr.number)}>Sí, fusionar</button>
                             </Show>
