@@ -5,7 +5,7 @@
 # Grove
 
 **Un cliente Git de escritorio, rápido y ligero, hecho en Rust.**<br/>
-Cambios, historial, ramas, stash, Pull Requests y resolución de conflictos en una sola ventana,<br/>
+Cambios, historial, ramas, stash, Pull Requests, resolución de conflictos y los scripts de cada proyecto en una sola ventana,<br/>
 con tus repositorios organizados en grupos y mensajes de commit asistidos por IA (opcional).
 
 [![Tauri](https://img.shields.io/badge/Tauri-2-24C8DB?logo=tauri&logoColor=white)](https://tauri.app)
@@ -21,6 +21,7 @@ con tus repositorios organizados en grupos y mensajes de commit asistidos por IA
 ## Contenido
 
 - [¿Por qué Grove?](#por-qué-grove)
+- [Novedades de la v0.1.1](#novedades-de-la-v011)
 - [Capturas](#capturas)
 - [Funciones](#funciones)
 - [Primeros pasos](#primeros-pasos)
@@ -40,6 +41,20 @@ con tus repositorios organizados en grupos y mensajes de commit asistidos por IA
 - **Organizado.** Agrupa repositorios por cliente, equipo o proyecto (arrastrando o desde el menú) y ponles alias.
 - **Familiar.** La disposición (barra superior, lista a la izquierda, detalle a la derecha) resulta natural si vienes de otros clientes Git de escritorio, con identidad visual propia en tema claro y oscuro.
 - **En español.** Interfaz y mensajes en español.
+
+---
+
+## Novedades de la v0.1.1
+
+- **Nueva interfaz.** Diseño minimalista con tema **claro y oscuro** y selector manual en la barra superior (también en ⌘/Ctrl+K), menú de perfil y ayuda integrada.
+- **Entorno: scripts y tareas por worktree.** Nueva pestaña (⌘/Ctrl+4) que detecta los scripts de `package.json`, Cargo, `uv`, los objetivos del `Makefile` y los `scripts/*.sh` ejecutables, y los lanza con la salida en vivo. **Fija**, reordena (arrastrando) y **oculta** los que quieras; cada sección se pliega. Solo corre en repositorios en los que confíes. [Más detalles](#entorno-scripts-y-tareas).
+- **Pull con cambios sin commitear, sin errores rojos.** Un diálogo te deja **commitear con IA y traer**, **commitear** (título y descripción) o **guardar en un stash y traer**, reaplicando tus cambios después. Si la IA falla, te pide el mensaje sin perder nada.
+- **Diffs con estadísticas** (+/−) por archivo y visor de diff renovado.
+- **Aviso de posibles secretos** antes de commitear (claves de nube, tokens, `.env`…), sin mostrar nunca los valores.
+- **Controles propios con el mismo diseño**: calendario, desplegables y campo de grupo con sugerencias sustituyen a los nativos del sistema.
+- **IA más pulida:** un destello diagonal indica que está redactando, en lugar del giro anterior.
+- **Renovación automática del token de GitHub** y arranque que ya no se bloquea por el llavero.
+- **Seguridad:** al abrir un archivo en Windows se bloquean los ejecutables (`.exe`, `.bat`, `.cmd`, `.ps1`…), incluso con puntos o espacios finales en el nombre.
 
 ---
 
@@ -73,6 +88,11 @@ Se adaptan al tema claro u oscuro de tu GitHub.
 </picture>
 
 <picture>
+  <source media="(prefers-color-scheme: dark)" srcset="screenshots/entorno-dark.png">
+  <img src="screenshots/entorno-light.png" alt="Entorno: scripts fijados y consola" width="100%">
+</picture>
+
+<picture>
   <source media="(prefers-color-scheme: dark)" srcset="screenshots/paleta-dark.png">
   <img src="screenshots/paleta-light.png" alt="Paleta de comandos" width="100%">
 </picture>
@@ -97,12 +117,13 @@ Se adaptan al tema claro u oscuro de tu GitHub.
 ### Cambios y commits
 - Lista de archivos modificados con casillas; al abrir un repo se muestra el diff del primer archivo.
 - **Staging parcial por línea y por bloque:** elige qué líneas entran al commit, o un bloque entero con la casilla de su cabecera `@@` (queda a medias si solo hay algunas líneas).
-- Diff **unificado o lado a lado**, con numeración, visor de imágenes (antes y ahora) y render virtual para diffs enormes.
+- Diff **unificado o lado a lado**, con numeración, **estadísticas +/− por archivo**, visor de imágenes (antes y ahora) y render virtual para diffs enormes.
 - **Descartar** cambios con confirmación, y menú de clic derecho por archivo: descartar, ignorar (añade a `.gitignore`), copiar ruta, mostrar en el explorador y abrir en el editor.
 - **macOS:** al arrancar, Grove añade `.DS_Store` al ignore **global** de Git (`core.excludesFile`, o `~/.config/git/ignore`), así nunca aparece como cambio ni se sube. No modifica los `.gitignore` de tus proyectos.
 - Con **un solo archivo** marcado, el resumen se puede dejar vacío: Grove usa «Crea / Actualiza / Elimina &lt;archivo&gt;», sin gastar IA.
 - Commit con resumen y descripción, **enmendar** el último commit y **deshacer** el último commit. Pasa por `git commit`, así que se respetan hooks y firma.
-- Botón ✨ para **redactar el commit con IA** (opcional, ver [más abajo](#mensajes-de-commit-con-ia)).
+- Botón ✨ para **redactar el commit con IA** (opcional, ver [más abajo](#mensajes-de-commit-con-ia)); mientras escribe, un destello recorre el botón y los campos.
+- **Detector de secretos:** antes de commitear, Grove avisa si los archivos marcados parecen contener claves o tokens (AWS, GitHub, Stripe, Slack, Google, cuentas de servicio, claves privadas, `.env`…). Se analiza en tu equipo y nunca se muestran los valores.
 
 ### Historial
 - **Recuperar** (reflog): lista de todos los sitios donde ha estado HEAD y «Crear rama…» en cualquiera, para rescatar commits tras un reset o un borrado.
@@ -121,6 +142,13 @@ Se adaptan al tema claro u oscuro de tu GitHub.
 - Crear (con opción de publicar al crear), cambiar, **renombrar** y **borrar**, locales y remotas.
 - Al cambiar de rama con cambios locales: dejarlos en stash o llevarlos contigo.
 
+### Entorno: scripts y tareas
+- Pestaña **Entorno** (⌘/Ctrl+4) por worktree: detecta los stacks (Node/Deno, Rust, Python con `uv`, Make y scripts de shell) y la paridad de tu `.env` con su plantilla (solo nombres de claves, sin valores), con botón para crear el `.env` desde la plantilla.
+- **Tareas detectadas:** scripts de `package.json`, `cargo check/test/clippy/build/run`, `uv sync`, objetivos del `Makefile` y `scripts/*.sh` ejecutables de la raíz (útil en backends).
+- **Fijar, ordenar y ocultar:** fija las que más usas (arrastra para ordenarlas), oculta las que estorban y pliega cada sección (**Fijados**, **Scripts**, **Ocultos**). Se recuerda por worktree.
+- **Consola en vivo** con la salida de cada tarea, detener, copiar y enlaces `localhost` clicables.
+- **Workspace Trust:** nada se ejecuta hasta que confías en el repositorio. Los nombres de tareas y argumentos se validan, no se usa una shell y las rutas no pueden salir del worktree.
+
 ### Stash
 - Guardar con mensaje, ver su lista, **renombrar**, eliminar, **aplicar** o **restaurar**, y ver el contenido y el diff de cada archivo del stash.
 
@@ -130,6 +158,7 @@ Se adaptan al tema claro u oscuro de tu GitHub.
 - Un solo botón superior que se adapta al estado: **Publicar**, **Push origin**, **Pull origin** o **Fetch origin**, con insignia de commits por subir/traer.
 - Desplegable con solo las acciones que aplican en ese momento.
 - Progreso en vivo de fetch, pull, push y clone.
+- **Pull con cambios locales:** si git se niega a traer porque tienes cambios sin commitear, un diálogo ofrece **commitear con IA**, **commitear** o **guardar en un stash** y reaplicarlo después; si la IA no puede, te pide título y descripción.
 - Si un push es rechazado porque el remoto tiene commits nuevos, se ofrece hacer pull primero. No hay push forzado en la interfaz, a propósito.
 
 ### Conflictos
@@ -141,7 +170,9 @@ Se adaptan al tema claro u oscuro de tu GitHub.
 - **Crear**, **fusionar** (merge, squash o rebase), **cerrar** y hacer *checkout* de un PR.
 
 ### Interfaz
-- Tema **claro y oscuro** según el sistema, con paleta verde propia.
+- Tema **claro y oscuro** con paleta verde propia: sigue al sistema o lo cambias con el botón de la barra superior.
+- **Calendario, desplegables y campos con sugerencias propios**, con un único diseño.
+- Menú de **perfil** y **ayuda integrada** con cada operación explicada (qué hace, cuándo usarla y cómo).
 - Arranca maximizada y sin destellos de color.
 - Iconos [Lucide](https://lucide.dev).
 
@@ -250,6 +281,7 @@ grove/
 ├── crates/
 │   ├── grove-git/             # Git: gix (lectura) + binario git (escritura/red)
 │   ├── grove-github/          # API de GitHub: OAuth, PRs, checks, avatares, repos
+│   ├── grove-dev/             # Entorno: detección de scripts, .env, secretos y ejecución segura
 │   ├── grove-ai/              # Mensajes de commit vía API compatible con OpenAI
 │   └── grove-store/           # SQLite: repos, alias, grupos y ajustes
 ├── app/
@@ -286,6 +318,7 @@ grove/
 - **IA apagada por defecto.** Solo se envía algo a un proveedor externo si lo configuras en ⚙, y únicamente el diff recortado de los archivos que marcaste. Su clave vive en el llavero del sistema, nunca en un archivo, y no se reenvía si cambias a otro proveedor.
 - **Fotos de autores:** con sesión iniciada, Grove consulta a GitHub quién es el autor de cada commit y carga su avatar desde `github.com`/`avatars.githubusercontent.com`. Para correos `noreply` de GitHub usa el identificador del propio correo; nunca envía tu correo real ni su hash (Gravatar). Sin sesión se muestran iniciales y no se pide ninguna imagen.
 - **Remotos con credenciales** en la URL se muestran sin ellas.
+- **Ejecución de scripts con confianza explícita:** las tareas de Entorno solo corren en repositorios que marcas como confiables, sin shell y con rutas confinadas al worktree.
 - **Sin push forzado** en la interfaz, para evitar sobrescribir historia remota por accidente.
 
 ---
@@ -312,15 +345,16 @@ npx vite build
 
 ## Estado del proyecto y hoja de ruta
 
-Grove está en desarrollo activo (v0.1). Lo anterior funciona hoy; esto es lo que falta o está pendiente:
+Grove está en desarrollo activo (v0.1.1). Lo anterior funciona hoy; esto es lo que falta o está pendiente:
 
 - [ ] Rebase y *squash* desde la interfaz
 - [ ] Pull Requests desde *forks*, paginación de más de 50 PR, re-ejecutar checks fallidos, reviews y comentarios en línea
 - [ ] Publicar en organizaciones
 - [ ] Varias cuentas de GitHub y GitHub Enterprise Server
 - [ ] Submódulos y Git LFS
-- [ ] Atajos de teclado completos (ya hay ⌘K paleta, ⌘⏎ commit, ⌘⇧P sincronizar, ⌘⇧F fetch, ⌘1/2/3 pestañas)
-- [ ] Selector manual de tema, i18n (es/en) y accesibilidad completa
+- [ ] Atajos de teclado completos (ya hay ⌘K paleta, ⌘⏎ commit, ⌘⇧P sincronizar, ⌘⇧F fetch, ⌘1/2/3/4 pestañas)
+- [ ] i18n (es/en), accesibilidad completa y navegación por teclado en calendario y desplegables
+- [ ] Entorno: scripts de subcarpetas en monorepos y de `scripts/` en Windows
 - [ ] Actualización automática firmada e integración CLI (`grove .`)
 
 **Metas de rendimiento** (objetivos de diseño, aún sin medir de forma sistemática): arranque en frío por debajo de 400 ms, menos de 150 MB de RAM en reposo y scroll fluido en historiales muy largos.
