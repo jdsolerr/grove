@@ -4,3 +4,7 @@ members = ["crates/*", "app/src-tauri"]
 
 [profile.release]
 lto = "thin"
+strip = true
+# sin panic = "abort": `blocking()` convierte el pánico de un comando en un error en vez de cerrar la app
+codegen-units = 1
+overflow-checks = true

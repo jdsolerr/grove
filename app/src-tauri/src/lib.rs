@@ -10,6 +10,12 @@ use tauri_specta::{collect_commands, Builder};
 pub struct FileChange {
     path: String,
     kind: String,
+    additions: u32,
+    deletions: u32,
+}
+
+fn file_change_dto(c: grove_git::FileChange) -> FileChange {
+    FileChange { path: c.path, kind: c.kind, additions: c.additions, deletions: c.deletions }
 }
 
 #[derive(Serialize, Type)]
@@ -34,13 +40,7 @@ async fn blocking<T: Send + 'static>(
 #[tauri::command]
 #[specta::specta]
 async fn changes(path: PathBuf) -> Result<Vec<FileChange>, String> {
-    blocking(move || {
-        Ok(grove_git::status_files(&path)?
-            .into_iter()
-            .map(|c| FileChange { path: c.path, kind: c.kind })
-            .collect())
-    })
-    .await
+    blocking(move || Ok(grove_git::status_files(&path)?.into_iter().map(file_change_dto).collect())).await
 }
 
 #[derive(Deserialize, Type)]
@@ -361,7 +361,7 @@ struct RepoChanged {
 #[tauri::command]
 #[specta::specta]
 fn watch_repo(app: tauri::AppHandle, w: tauri::State<Watcher>, path: PathBuf) -> Result<(), String> {
-    *app.state::<Refresh>().current.lock().unwrap() = Some(path.to_string_lossy().into_owned());
+    *app.state::<Refresh>().current.lock().unwrap_or_else(|e| e.into_inner()) = Some(path.to_string_lossy().into_owned());
     use grove_git::RepoEvent;
     use notify::RecursiveMode::{NonRecursive, Recursive};
     let dirs = grove_git::watch_dirs(&path).map_err(|e| e.to_string())?;
@@ -394,7 +394,7 @@ fn watch_repo(app: tauri::AppHandle, w: tauri::State<Watcher>, path: PathBuf) ->
         wt.watch(&git_dir, NonRecursive).map_err(hint)?;
         wt.watch(&common.join("refs"), Recursive).map_err(hint)?;
     }
-    *w.lock().unwrap() = Some(deb); // soltar el anterior lo detiene
+    *w.lock().unwrap_or_else(|e| e.into_inner()) = Some(deb); // soltar el anterior lo detiene
     Ok(())
 }
 
@@ -435,7 +435,7 @@ async fn pull(app: tauri::AppHandle, db: tauri::State<'_, Db>, path: PathBuf) ->
 }
 
 fn pull_rebase_on(db: &Db) -> bool {
-    db.lock().unwrap().get("pull_rebase").is_ok_and(|v| v == "1")
+    db.lock().unwrap_or_else(|e| e.into_inner()).get("pull_rebase").is_ok_and(|v| v == "1")
 }
 
 /// ¿«Pull» reaplica tus commits encima (rebase, historial lineal) en vez de crear una fusión?
@@ -448,7 +448,20 @@ fn pull_rebase(db: tauri::State<Db>) -> bool {
 #[tauri::command]
 #[specta::specta]
 fn set_pull_rebase(db: tauri::State<Db>, on: bool) -> Result<(), String> {
-    db.lock().unwrap().set("pull_rebase", if on { "1" } else { "0" }).map_err(|e| e.to_string())
+    db.lock().unwrap_or_else(|e| e.into_inner()).set("pull_rebase", if on { "1" } else { "0" }).map_err(|e| e.to_string())
+}
+
+/// Preferencia de tema visual (`"system"`, `"light"` o `"dark"`).
+#[tauri::command]
+#[specta::specta]
+fn theme(db: tauri::State<Db>) -> String {
+    db.lock().unwrap_or_else(|e| e.into_inner()).theme().unwrap_or_else(|_| "system".into())
+}
+
+#[tauri::command]
+#[specta::specta]
+fn set_theme(db: tauri::State<Db>, theme: String) -> Result<(), String> {
+    db.lock().unwrap_or_else(|e| e.into_inner()).set_theme(&theme).map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -523,8 +536,8 @@ fn cpus() -> usize {
 async fn repos_overview(paths: Vec<String>) -> Result<Vec<RepoOverview>, String> {
     blocking(move || {
         let out = Mutex::new(Vec::with_capacity(paths.len()));
-        par_each(&paths, cpus(), |p| out.lock().unwrap().push(overview(p)));
-        Ok(out.into_inner().unwrap())
+        par_each(&paths, cpus(), |p| out.lock().unwrap_or_else(|e| e.into_inner()).push(overview(p)));
+        Ok(out.into_inner().unwrap_or_else(|e| e.into_inner()))
     })
     .await
 }
@@ -553,7 +566,7 @@ fn refresh_all(app: &tauri::AppHandle) {
     if !st.ready.load(Acquire) || st.busy.swap(true, AcqRel) {
         return;
     }
-    let Ok(paths) = app.state::<Db>().lock().unwrap().repos() else {
+    let Ok(paths) = app.state::<Db>().lock().unwrap_or_else(|e| e.into_inner()).repos() else {
         st.busy.store(false, std::sync::atomic::Ordering::Release);
         return;
     };
@@ -561,23 +574,23 @@ fn refresh_all(app: &tauri::AppHandle) {
     std::thread::spawn(move || {
         let st = app.state::<Refresh>();
         let now = std::time::Instant::now();
-        let local = st.last_local.lock().unwrap().is_none_or(|t| now.duration_since(t) > LOCAL_EVERY);
+        let local = st.last_local.lock().unwrap_or_else(|e| e.into_inner()).is_none_or(|t| now.duration_since(t) > LOCAL_EVERY);
         if local {
-            *st.last_local.lock().unwrap() = Some(now);
+            *st.last_local.lock().unwrap_or_else(|e| e.into_inner()) = Some(now);
             par_each(&paths, cpus(), |p| {
                 let _ = app.emit("repo-overview", overview(p));
             });
         }
-        let cur = st.current.lock().unwrap().clone();
+        let cur = st.current.lock().unwrap_or_else(|e| e.into_inner()).clone();
         let due: Vec<&String> = paths
             .iter()
             .filter(|p| Some(*p) != cur.as_ref())
-            .filter(|p| st.tried.lock().unwrap().get(*p).is_none_or(|t| now.duration_since(*t) > FETCH_EVERY))
+            .filter(|p| st.tried.lock().unwrap_or_else(|e| e.into_inner()).get(*p).is_none_or(|t| now.duration_since(*t) > FETCH_EVERY))
             .filter(|p| grove_git::has_origin(std::path::Path::new(p)))
             .collect();
         let tok = token();
         par_each(&due, FETCH_WORKERS, |p| {
-            st.tried.lock().unwrap().insert((*p).clone(), std::time::Instant::now());
+            st.tried.lock().unwrap_or_else(|e| e.into_inner()).insert((*p).clone(), std::time::Instant::now());
             let path = std::path::Path::new(p.as_str());
             // Sin red o sin permisos: se ignora y se reintenta pasado el intervalo.
             if grove_git::fetch_quiet(path, tok.as_deref(), FETCH_TIMEOUT).is_ok() {
@@ -628,7 +641,7 @@ async fn sync_repos(app: tauri::AppHandle, paths: Vec<String>, pull: bool) -> Re
         let out = Mutex::new(Vec::with_capacity(paths.len()));
         par_each(&paths, FETCH_WORKERS, |p| {
             let path = std::path::Path::new(p.as_str());
-            app.state::<Refresh>().tried.lock().unwrap().insert(p.clone(), std::time::Instant::now());
+            app.state::<Refresh>().tried.lock().unwrap_or_else(|e| e.into_inner()).insert(p.clone(), std::time::Instant::now());
             let r = (|| -> anyhow::Result<(&str, String)> {
                 if !grove_git::has_origin(path) {
                     return Ok(("ok", "sin remoto".into()));
@@ -649,9 +662,9 @@ async fn sync_repos(app: tauri::AppHandle, paths: Vec<String>, pull: bool) -> Re
                 Ok((s, d)) => (s.to_string(), d),
                 Err(e) => ("failed".into(), e.to_string()),
             };
-            out.lock().unwrap().push(RepoSync { path: p.clone(), status, detail });
+            out.lock().unwrap_or_else(|e| e.into_inner()).push(RepoSync { path: p.clone(), status, detail });
         });
-        Ok(out.into_inner().unwrap())
+        Ok(out.into_inner().unwrap_or_else(|e| e.into_inner()))
     })
     .await
 }
@@ -834,7 +847,7 @@ async fn gh_repos() -> Result<Vec<GhRepo>, String> {
 async fn clone_repo(app: tauri::AppHandle, db: tauri::State<'_, Db>, parent: PathBuf, url: String, name: String) -> Result<String, String> {
     let dest = blocking(move || grove_git::clone(&parent, url.trim(), name.trim(), token().as_deref(), &mut progress(app))).await?;
     let dest = dest.to_str().ok_or("ruta no UTF-8")?.to_string();
-    db.lock().unwrap().add_repo(&dest).map_err(|e| e.to_string())?;
+    db.lock().unwrap_or_else(|e| e.into_inner()).add_repo(&dest).map_err(|e| e.to_string())?;
     Ok(dest)
 }
 
@@ -968,6 +981,16 @@ async fn pr_checks(path: PathBuf, sha: String) -> Result<Vec<Check>, String> {
     blocking(move || {
         let (t, o, r) = gh_ctx(&path)?;
         Ok(grove_github::pr_checks(&t, &o, &r, &sha)?.into_iter().map(|c| Check { name: c.name, state: c.state, url: c.url }).collect())
+    })
+    .await
+}
+
+#[tauri::command]
+#[specta::specta]
+async fn pr_rerun_failed(path: PathBuf, sha: String) -> Result<u32, String> {
+    blocking(move || {
+        let (t, o, r) = gh_ctx(&path)?;
+        grove_github::rerun_failed_runs(&t, &o, &r, &sha)
     })
     .await
 }
@@ -1125,7 +1148,7 @@ async fn commit_info(path: PathBuf, id: String) -> Result<CommitDetail, String> 
             body: i.body,
             additions: i.additions,
             deletions: i.deletions,
-            files: i.files.into_iter().map(|c| FileChange { path: c.path, kind: c.kind }).collect(),
+            files: i.files.into_iter().map(file_change_dto).collect(),
         })
     })
     .await
@@ -1150,7 +1173,7 @@ type Db = Mutex<grove_store::Store>;
 #[specta::specta]
 async fn list_repos(db: tauri::State<'_, Db>) -> Result<Vec<RepoEntry>, String> {
     let (paths, meta) = {
-        let d = db.lock().unwrap();
+        let d = db.lock().unwrap_or_else(|e| e.into_inner());
         (d.repos().map_err(|e| e.to_string())?, d.meta().map_err(|e| e.to_string())?)
     };
     blocking(move || {
@@ -1168,7 +1191,7 @@ async fn list_repos(db: tauri::State<'_, Db>) -> Result<Vec<RepoEntry>, String> 
 #[tauri::command]
 #[specta::specta]
 fn set_repo_meta(db: tauri::State<Db>, path: String, alias: String, group: String) -> Result<(), String> {
-    db.lock().unwrap().set_meta(&path, &alias, &group).map_err(|e| e.to_string())
+    db.lock().unwrap_or_else(|e| e.into_inner()).set_meta(&path, &alias, &group).map_err(|e| e.to_string())
 }
 
 #[derive(Serialize, Type)]
@@ -1191,7 +1214,7 @@ pub struct AiSettings {
 #[specta::specta]
 fn ai_settings(db: tauri::State<Db>) -> Result<AiSettings, String> {
     let has_key = grove_ai::load_key().is_some(); // antes del lock: no bloquear la DB mientras responde el llavero
-    let db = db.lock().unwrap();
+    let db = db.lock().unwrap_or_else(|e| e.into_inner());
     let get = |k| db.get(k).map_err(|e| e.to_string());
     Ok(AiSettings { base_url: get("ai_base_url")?, model: get("ai_model")?, has_key })
 }
@@ -1207,7 +1230,7 @@ fn set_ai_settings(db: tauri::State<Db>, base_url: String, model: String, key: O
     if !base_url.is_empty() && model.is_empty() {
         return Err("falta el modelo".into());
     }
-    let db = db.lock().unwrap();
+    let db = db.lock().unwrap_or_else(|e| e.into_inner());
     let prev = db.get("ai_base_url").map_err(|e| e.to_string())?;
     // Otro proveedor sin clave nueva: no reenviar la anterior a un host distinto.
     let key = key.or_else(|| (prev != base_url || base_url.is_empty()).then(String::new));
@@ -1222,7 +1245,7 @@ fn set_ai_settings(db: tauri::State<Db>, base_url: String, model: String, key: O
 #[specta::specta]
 async fn ai_commit_message(db: tauri::State<'_, Db>, path: PathBuf, files: Vec<String>) -> Result<AiMessage, String> {
     let cfg = {
-        let db = db.lock().unwrap();
+        let db = db.lock().unwrap_or_else(|e| e.into_inner());
         grove_ai::Config::new(db.get("ai_base_url").unwrap_or_default(), db.get("ai_model").unwrap_or_default())
     };
     blocking(move || {
@@ -1240,7 +1263,7 @@ async fn ai_commit_message(db: tauri::State<'_, Db>, path: PathBuf, files: Vec<S
 #[tauri::command]
 #[specta::specta]
 async fn stash_files(path: PathBuf, index: u32) -> Result<Vec<FileChange>, String> {
-    blocking(move || Ok(grove_git::stash_files(&path, index)?.into_iter().map(|f| FileChange { path: f.path, kind: f.kind }).collect())).await
+    blocking(move || Ok(grove_git::stash_files(&path, index)?.into_iter().map(file_change_dto).collect())).await
 }
 
 #[tauri::command]
@@ -1262,7 +1285,7 @@ async fn add_repo(db: tauri::State<'_, Db>, path: PathBuf) -> Result<(), String>
     let p = path.clone();
     blocking(move || grove_git::current_branch(&p)).await?;
     let path = path.to_str().ok_or("ruta no UTF-8")?;
-    db.lock().unwrap().add_repo(path).map_err(|e| e.to_string())
+    db.lock().unwrap_or_else(|e| e.into_inner()).add_repo(path).map_err(|e| e.to_string())
 }
 
 #[derive(Serialize, Type)]
@@ -1304,25 +1327,25 @@ fn app_ready(window: tauri::WebviewWindow) {
 #[tauri::command]
 #[specta::specta]
 fn list_groups(db: tauri::State<Db>) -> Result<Vec<String>, String> {
-    db.lock().unwrap().groups().map_err(|e| e.to_string())
+    db.lock().unwrap_or_else(|e| e.into_inner()).groups().map_err(|e| e.to_string())
 }
 
 #[tauri::command]
 #[specta::specta]
 fn add_group(db: tauri::State<Db>, name: String) -> Result<(), String> {
-    db.lock().unwrap().add_group(&name).map_err(|e| e.to_string())
+    db.lock().unwrap_or_else(|e| e.into_inner()).add_group(&name).map_err(|e| e.to_string())
 }
 
 #[tauri::command]
 #[specta::specta]
 fn delete_group(db: tauri::State<Db>, name: String) -> Result<(), String> {
-    db.lock().unwrap().delete_group(&name).map_err(|e| e.to_string())
+    db.lock().unwrap_or_else(|e| e.into_inner()).delete_group(&name).map_err(|e| e.to_string())
 }
 
 #[tauri::command]
 #[specta::specta]
 fn remove_repo(db: tauri::State<Db>, path: String) -> Result<(), String> {
-    db.lock().unwrap().remove_repo(&path).map_err(|e| e.to_string())
+    db.lock().unwrap_or_else(|e| e.into_inner()).remove_repo(&path).map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -1331,20 +1354,307 @@ async fn branch(path: PathBuf) -> Result<String, String> {
     blocking(move || grove_git::current_branch(&path)).await
 }
 
+// ---- Entorno, secretos y ejecución segura por worktree (`grove-dev`) ----
+
+type Runner = std::sync::Arc<grove_dev::DevRunner>;
+
+#[derive(Serialize, Type)]
+pub struct EnvReportDto {
+    worktree: String,
+    stacks: Vec<String>,
+    node: Option<grove_dev::NodeInfo>,
+    rust: Option<grove_dev::RustInfo>,
+    python: Option<grove_dev::PythonInfo>,
+    tasks: Vec<grove_dev::DevTask>,
+    env: grove_dev::EnvStatus,
+}
+
+impl From<grove_dev::EnvReport> for EnvReportDto {
+    fn from(r: grove_dev::EnvReport) -> Self {
+        Self {
+            worktree: r.worktree,
+            stacks: r.stacks,
+            node: r.node,
+            rust: r.rust,
+            python: r.python,
+            tasks: r.tasks,
+            env: r.env,
+        }
+    }
+}
+
+#[derive(Serialize, Type)]
+pub struct DevRunInfoDto {
+    run_id: u32,
+    task_id: String,
+    label: String,
+    worktree: String,
+    pid: u32,
+    started_at: u32,
+    urls: Vec<String>,
+}
+
+impl From<grove_dev::DevRunInfo> for DevRunInfoDto {
+    fn from(r: grove_dev::DevRunInfo) -> Self {
+        Self {
+            run_id: r.run_id.min(u32::MAX as u64) as u32,
+            task_id: r.task_id,
+            label: r.label,
+            worktree: r.worktree,
+            pid: r.pid,
+            started_at: r.started_at.min(u32::MAX as u64) as u32,
+            urls: r.urls,
+        }
+    }
+}
+
+#[derive(Serialize, Type)]
+pub struct LocalPortDto {
+    port: u16,
+    pid: u32,
+    address: String,
+    process_name: Option<String>,
+    managed_run_id: Option<u32>,
+    managed_task_id: Option<String>,
+    url: String,
+}
+
+impl From<grove_dev::LocalPort> for LocalPortDto {
+    fn from(p: grove_dev::LocalPort) -> Self {
+        Self {
+            port: p.port,
+            pid: p.pid,
+            address: p.address,
+            process_name: p.process_name,
+            managed_run_id: p.managed_run_id.map(|id| id.min(u32::MAX as u64) as u32),
+            managed_task_id: p.managed_task_id,
+            url: p.url,
+        }
+    }
+}
+
+fn registered_repos(db: &Db) -> anyhow::Result<Vec<String>> {
+    db.lock().unwrap_or_else(|e| e.into_inner()).repos()
+}
+
+/// Comprueba que `target` sea un repo registrado en `Store` o un worktree válido de alguno de ellos.
+fn resolve_registered_repo(repos: &[String], target: &std::path::Path) -> anyhow::Result<(String, PathBuf)> {
+    let canon_target = std::fs::canonicalize(target)
+        .map_err(|_| anyhow::anyhow!("la ruta del repositorio o worktree no existe"))?;
+    if !canon_target.is_dir() {
+        anyhow::bail!("la ruta no es un directorio");
+    }
+    for repo_path in repos {
+        if let Ok(canon_repo) = std::fs::canonicalize(std::path::Path::new(repo_path))
+            && canon_repo == canon_target
+        {
+            return Ok((repo_path.clone(), canon_target));
+        }
+    }
+    for repo_path in repos {
+        if let Ok(wts) = grove_git::worktrees(std::path::Path::new(repo_path)) {
+            for wt in wts {
+                if let Ok(canon_wt) = std::fs::canonicalize(std::path::Path::new(&wt.path))
+                    && canon_wt == canon_target
+                {
+                    return Ok((repo_path.clone(), canon_target));
+                }
+            }
+        }
+    }
+    anyhow::bail!("el repositorio o worktree no está registrado en Grove")
+}
+
+#[tauri::command]
+#[specta::specta]
+async fn dev_inspect(db: tauri::State<'_, Db>, path: PathBuf) -> Result<EnvReportDto, String> {
+    let repos = registered_repos(&db).map_err(|e| e.to_string())?;
+    blocking(move || {
+        let (_, canon) = resolve_registered_repo(&repos, &path)?;
+        Ok(EnvReportDto::from(grove_dev::inspect(&canon)?))
+    })
+    .await
+}
+
+#[tauri::command]
+#[specta::specta]
+async fn dev_init_env(db: tauri::State<'_, Db>, path: PathBuf) -> Result<String, String> {
+    let repos = registered_repos(&db).map_err(|e| e.to_string())?;
+    blocking(move || {
+        let (_, canon) = resolve_registered_repo(&repos, &path)?;
+        grove_dev::init_env(&canon)
+    })
+    .await
+}
+
+#[tauri::command]
+#[specta::specta]
+async fn dev_scan_secrets(
+    db: tauri::State<'_, Db>,
+    path: PathBuf,
+    files: Vec<String>,
+) -> Result<Vec<grove_dev::SecretFinding>, String> {
+    let repos = registered_repos(&db).map_err(|e| e.to_string())?;
+    blocking(move || {
+        let (_, canon) = resolve_registered_repo(&repos, &path)?;
+        grove_dev::scan_secrets(&canon, &files)
+    })
+    .await
+}
+
+#[tauri::command]
+#[specta::specta]
+async fn dev_repo_trusted(db: tauri::State<'_, Db>, path: PathBuf) -> Result<bool, String> {
+    let repos = registered_repos(&db).map_err(|e| e.to_string())?;
+    let (repo_path, _) = blocking(move || resolve_registered_repo(&repos, &path)).await?;
+    db.lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .is_repo_trusted(&repo_path)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+#[specta::specta]
+async fn dev_set_repo_trusted(
+    db: tauri::State<'_, Db>,
+    path: PathBuf,
+    trusted: bool,
+) -> Result<(), String> {
+    let repos = registered_repos(&db).map_err(|e| e.to_string())?;
+    let (repo_path, _) = blocking(move || resolve_registered_repo(&repos, &path)).await?;
+    db.lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .set_repo_trusted(&repo_path, trusted)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+#[specta::specta]
+async fn dev_start_task(
+    _app: tauri::AppHandle,
+    db: tauri::State<'_, Db>,
+    runner: tauri::State<'_, Runner>,
+    path: PathBuf,
+    task_id: String,
+) -> Result<DevRunInfoDto, String> {
+    let repos = registered_repos(&db).map_err(|e| e.to_string())?;
+    let (repo_path, canon) = blocking(move || resolve_registered_repo(&repos, &path)).await?;
+    let trusted = db
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .is_repo_trusted(&repo_path)
+        .map_err(|e| e.to_string())?;
+    if !trusted {
+        return Err("este repositorio aún no es de confianza: confía en él antes de ejecutar tareas".into());
+    }
+    let runner = std::sync::Arc::clone(&*runner);
+    blocking(move || Ok(DevRunInfoDto::from(runner.start_task(&canon, &task_id)?))).await
+}
+
+#[tauri::command]
+#[specta::specta]
+fn dev_stop_task(runner: tauri::State<'_, Runner>, run_id: u32) -> Result<(), String> {
+    if run_id == 0 {
+        return Err("run_id no válido".into());
+    }
+    runner.stop_task(run_id as u64).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+#[specta::specta]
+async fn dev_running_tasks(
+    db: tauri::State<'_, Db>,
+    runner: tauri::State<'_, Runner>,
+    path: Option<PathBuf>,
+) -> Result<Vec<DevRunInfoDto>, String> {
+    let runner = std::sync::Arc::clone(&*runner);
+    match path {
+        Some(p) => {
+            let repos = registered_repos(&db).map_err(|e| e.to_string())?;
+            blocking(move || {
+                let (_, canon) = resolve_registered_repo(&repos, &p)?;
+                Ok(runner
+                    .runs_for_worktree(&canon)?
+                    .into_iter()
+                    .map(DevRunInfoDto::from)
+                    .collect())
+            })
+            .await
+        }
+        None => Ok(runner.list_runs().into_iter().map(DevRunInfoDto::from).collect()),
+    }
+}
+
+#[tauri::command]
+#[specta::specta]
+async fn dev_local_ports(
+    db: tauri::State<'_, Db>,
+    runner: tauri::State<'_, Runner>,
+    path: Option<PathBuf>,
+) -> Result<Vec<LocalPortDto>, String> {
+    let runner = std::sync::Arc::clone(&*runner);
+    match path {
+        Some(p) => {
+            let repos = registered_repos(&db).map_err(|e| e.to_string())?;
+            blocking(move || {
+                let (_, canon) = resolve_registered_repo(&repos, &p)?;
+                Ok(runner
+                    .local_ports(Some(&canon))?
+                    .into_iter()
+                    .map(LocalPortDto::from)
+                    .collect())
+            })
+            .await
+        }
+        None => blocking(move || {
+            Ok(runner
+                .local_ports(None)?
+                .into_iter()
+                .map(LocalPortDto::from)
+                .collect())
+        })
+        .await,
+    }
+}
+
+fn specta_builder() -> Builder<tauri::Wry> {
+    Builder::<tauri::Wry>::new().commands(collect_commands![
+        changes, history, list_repos, add_repo, remove_repo, branch, branches, switch_branch,
+        last_fetched, fetch, worktrees, file_diff, commit, last_message, undo_commit, discard,
+        watch_repo, open_in, image_versions, commit_info, commit_diff, identity, create_branch,
+        rename_branch, delete_branch, gh_login_start, gh_login_poll, gh_user, gh_logout,
+        gh_avatars, pull, push, sync_state, repo_private, merge_abort, gh_repos, clone_repo,
+        authors, stash_list, stash_push, stash_op, set_repo_meta, stash_files, stash_diff,
+        worktree_add, stash_rename, pr_list, pr_detail, pr_create, pr_merge, pr_close,
+        default_branch, pr_checkout, pr_checks, pr_rerun_failed, pr_comments, pr_comment, gh_publish, wt_remove,
+        delete_remote_branch, resolve_conflict, merge_continue, ai_settings, set_ai_settings,
+        ai_commit_message, list_groups, add_group, delete_group, repo_info, app_ready,
+        repos_overview, merge_branch, revert_commit, cherry_pick, sync_repos, tags, create_tag,
+        delete_tag, stale_branches, clean_branches, ghost_worktrees, forget_ghost_worktrees,
+        reflog, branch_at, commits_since, reset_to, pull_rebase, set_pull_rebase, theme,
+        set_theme, compare_branches, compare_diff, conflict_sides, file_action, ignore_file,
+        dev_inspect, dev_init_env, dev_scan_secrets, dev_repo_trusted, dev_set_repo_trusted,
+        dev_start_task, dev_stop_task, dev_running_tasks, dev_local_ports
+    ])
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    let builder = Builder::<tauri::Wry>::new().commands(collect_commands![changes, history, list_repos, add_repo, remove_repo, branch, branches, switch_branch, last_fetched, fetch, worktrees, file_diff, commit, last_message, undo_commit, discard, watch_repo, open_in, image_versions, commit_info, commit_diff, identity, create_branch, rename_branch, delete_branch, gh_login_start, gh_login_poll, gh_user, gh_logout, gh_avatars, pull, push, sync_state, repo_private, merge_abort, gh_repos, clone_repo, authors, stash_list, stash_push, stash_op, set_repo_meta, stash_files, stash_diff, worktree_add, stash_rename, pr_list, pr_detail, pr_create, pr_merge, pr_close, default_branch, pr_checkout, pr_checks, pr_comments, pr_comment, gh_publish, wt_remove, delete_remote_branch, resolve_conflict, merge_continue, ai_settings, set_ai_settings, ai_commit_message, list_groups, add_group, delete_group, repo_info, app_ready, repos_overview, merge_branch, revert_commit, cherry_pick, sync_repos, tags, create_tag, delete_tag, stale_branches, clean_branches, ghost_worktrees, forget_ghost_worktrees, reflog, branch_at, commits_since, reset_to, pull_rebase, set_pull_rebase, compare_branches, compare_diff, conflict_sides, file_action, ignore_file]);
+    let builder = specta_builder();
 
     #[cfg(debug_assertions)]
-    builder
-        .export(specta_typescript::Typescript::default(), "../src/bindings.ts")
-        .expect("export bindings");
+    if std::path::Path::new("../src").is_dir() {
+        let _ = builder.export(specta_typescript::Typescript::default(), "../src/bindings.ts");
+    }
 
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())
         .setup(|app| {
-            let dir = app.path().app_data_dir()?;
+            let dir = match std::env::var_os("GROVE_DATA_DIR") {
+                Some(v) if !v.to_string_lossy().trim().is_empty() => PathBuf::from(v),
+                _ => app.path().app_data_dir()?,
+            };
             std::fs::create_dir_all(&dir)?;
             // macOS: `.DS_Store` ignorado globalmente en Git, para que nunca se cuele en un commit.
             #[cfg(target_os = "macos")]
@@ -1356,17 +1666,90 @@ pub fn run() {
                     let _ = w.show();
                 });
             }
+            let out_handle = app.handle().clone();
+            let exit_handle = app.handle().clone();
+            let runner = std::sync::Arc::new(grove_dev::DevRunner::with_hooks(grove_dev::DevHooks {
+                on_output: std::sync::Arc::new(move |ev| {
+                    let _ = out_handle.emit("dev-output", &ev);
+                }),
+                on_exit: std::sync::Arc::new(move |ev| {
+                    let _ = exit_handle.emit("dev-exit", &ev);
+                }),
+            }));
+            app.manage(runner);
             app.manage(Watcher::default());
             app.manage(Refresh::default());
             app.manage(Mutex::new(grove_store::Store::open(&dir.join("grove.db"))?));
             Ok(())
         })
-        .on_window_event(|w, e| {
-            if let tauri::WindowEvent::Focused(true) = e {
-                refresh_all(w.app_handle());
+        .on_window_event(|w, e| match e {
+            tauri::WindowEvent::Focused(true) => refresh_all(w.app_handle()),
+            tauri::WindowEvent::Destroyed => {
+                if let Some(runner) = w.app_handle().try_state::<Runner>() {
+                    let _ = runner.stop_all();
+                }
             }
+            _ => {}
         })
         .invoke_handler(builder.invoke_handler())
-        .run(tauri::generate_context!())
-        .expect("error while running tauri application");
+        .build(tauri::generate_context!())
+        .expect("error while building tauri application")
+        .run(|app, event| {
+            if matches!(event, tauri::RunEvent::Exit | tauri::RunEvent::ExitRequested { .. })
+                && let Some(runner) = app.try_state::<Runner>()
+            {
+                let _ = runner.stop_all();
+            }
+        });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::process::Command;
+
+    #[test]
+    fn resolve_registered_repo_valida_repo_y_worktree() {
+        let base = std::env::temp_dir().join(format!("grove-app-reg-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let main_repo = base.join("main-repo");
+        let wt_repo = base.join("wt-repo");
+        let outside = base.join("outside");
+        std::fs::create_dir_all(&main_repo).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+
+        let git = |cwd: &std::path::Path, args: &[&str]| {
+            let st = Command::new("git").current_dir(cwd).args(args).status().unwrap();
+            assert!(st.success(), "git {args:?} falló");
+        };
+        git(&main_repo, &["init", "-q"]);
+        git(&main_repo, &["config", "user.name", "Test"]);
+        git(&main_repo, &["config", "user.email", "test@example.com"]);
+        std::fs::write(main_repo.join("README.md"), "hi\n").unwrap();
+        git(&main_repo, &["add", "."]);
+        git(&main_repo, &["commit", "-qm", "init"]);
+        git(
+            &main_repo,
+            &["worktree", "add", "-b", "feat/wt", wt_repo.to_str().unwrap()],
+        );
+
+        let repos = vec![main_repo.to_string_lossy().into_owned()];
+        let (reg_main, _) = resolve_registered_repo(&repos, &main_repo).unwrap();
+        assert_eq!(reg_main, repos[0]);
+
+        let (reg_wt, _) = resolve_registered_repo(&repos, &wt_repo).unwrap();
+        assert_eq!(reg_wt, repos[0]);
+
+        assert!(resolve_registered_repo(&repos, &outside).is_err());
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn specta_exporta_bindings_limpios() {
+        let bindings = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../src/bindings.ts");
+        specta_builder()
+            .export(specta_typescript::Typescript::default(), &bindings)
+            .expect("export bindings.ts");
+    }
 }

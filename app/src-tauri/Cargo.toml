@@ -1,6 +1,6 @@
 [package]
 name = "grove"
-version = "0.1.0"
+version = "0.1.1"
 description = "Cliente Git de escritorio"
 authors = ["Grove"]
 edition = "2024"
@@ -37,3 +37,4 @@ notify = "8"
 notify-debouncer-mini = "0.7.0"
 grove-github = { path = "../../crates/grove-github" }
 grove-ai = { path = "../../crates/grove-ai" }
+grove-dev = { path = "../../crates/grove-dev" }

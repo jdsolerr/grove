@@ -1,7 +1,7 @@
 // Iconos Lucide (ISC, https://lucide.dev): trazo fino y esquinas redondeadas, propios de Grove.
 import { Dynamic } from "solid-js/web";
 import {
-  Archive, ArrowDown, Cherry, CircleQuestionMark, GitMerge, Tag, TriangleAlert, ArrowUp, Check, ChevronDown, ChevronUp, Clock, Code, Copy, FileMinus, FileOutput, FilePenLine, FilePlus,
+  Archive, ArrowDown, Calendar, ChevronLeft, ChevronRight, Cherry, CircleQuestionMark, Cpu, Eraser, Eye, EyeOff, ExternalLink, GitMerge, GitPullRequest, Info, Keyboard, KeyRound, LogIn, LogOut, Monitor, Moon, Package, Pin, Play, ShieldAlert, ShieldCheck, Square, Sun, Tag, TriangleAlert, ArrowUp, Check, ChevronDown, ChevronUp, Clock, Code, Copy, FileMinus, FileOutput, FilePenLine, FilePlus,
   Folder, FolderGit2, FolderInput, GitBranch, GitCommitHorizontal, ListFilter, Lock, Pencil, Plus, RefreshCw, Search, Settings, Sparkles, SquareTerminal, Trash, Undo2, UserPlus, X,
 } from "lucide-solid";
 
@@ -14,6 +14,7 @@ const I = {
   repo: FolderGit2,
   fileDirectory: Folder,
   gitBranch: GitBranch,
+  gitPullRequest: GitPullRequest,
   sync: RefreshCw,
   triangleDown: ChevronDown,
   triangleUp: ChevronUp,
@@ -42,6 +43,28 @@ const I = {
   tag: Tag,
   help: CircleQuestionMark,
   warn: TriangleAlert,
+  sun: Sun,
+  moon: Moon,
+  monitor: Monitor,
+  externalLink: ExternalLink,
+  info: Info,
+  keyboard: Keyboard,
+  logIn: LogIn,
+  logOut: LogOut,
+  play: Play,
+  pin: Pin,
+  calendar: Calendar,
+  chevronLeft: ChevronLeft,
+  chevronRight: ChevronRight,
+  eye: Eye,
+  eyeOff: EyeOff,
+  square: Square,
+  shieldCheck: ShieldCheck,
+  shieldAlert: ShieldAlert,
+  package: Package,
+  cpu: Cpu,
+  eraser: Eraser,
+  keyRound: KeyRound,
 } as const;
 
 export type IconName = keyof typeof I;

@@ -1,58 +1,48 @@
+import { Combo } from "./components/Combo";
+import { Select } from "./components/Select";
+import { DatePicker } from "./components/DatePicker";
 import { createEffect, createMemo, createResource, createSignal, For, on, onCleanup, Show } from "solid-js";
 import { open } from "@tauri-apps/plugin-dialog";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import { listen } from "@tauri-apps/api/event";
-import { createVirtualizer } from "@tanstack/solid-virtual";
 import { commands, type Commit, type RepoOverview } from "./bindings";
 import { Icon, type IconName } from "./icons";
+import { Avatar, initialsOf, setApiAvatars, setGhUserNow, setSelfAvatar } from "./components/Avatar";
+import { DiffView, hunkLines, IMG, ImageView, isBinary, resolveDiffStats, selectable, SplitView } from "./components/DiffViewer";
+import { DiffHead, FilePathLabel, KindBadge, StatPills } from "./components/FileBits";
+import { HelpDialog } from "./components/HelpDialog";
+import { ProfilePopover, type ThemeMode } from "./components/ProfilePopover";
+import { DevPanel, DevSidebar } from "./components/DevPanel";
+import { SecretGuardBanner } from "./components/SecretGuardBanner";
+import {
+  devCmds,
+  type DevExitEvent,
+  type DevLogLine,
+  type DevOutputEvent,
+  type DevRunInfo,
+  type DevTask,
+  type LocalPortDto,
+  normWtPath,
+  type SecretFinding,
+} from "./components/devTypes";
 import "./App.css";
+
+const focusOnMount = (el: HTMLElement) => queueMicrotask(() => el.focus());
 
 const name = (p: string) => p.split(/[\\/]/).filter(Boolean).pop() ?? p;
 // Nombre a mostrar: el alias del usuario; si no, el del repo en GitHub (origin); si no, el de la carpeta.
 const repoLabel = (r: { path: string; alias: string; repo?: string | null }) => r.alias || r.repo || name(r.path);
-const split = (p: string) => {
-  const i = p.lastIndexOf("/");
-  return [p.slice(0, i + 1), p.slice(i + 1)];
-};
-
-const statusIcon: Record<string, "diffAdded" | "diffModified" | "diffRemoved" | "diffRenamed"> = {
-  Added: "diffAdded", Modified: "diffModified", Removed: "diffRemoved", TypeChange: "diffModified", Rename: "diffRenamed",
-};
 const isMac = navigator.userAgent.includes("Mac");
 
-// Fotos de GitHub: opt-in (por defecto apagado). Al activarlas, el webview pide la imagen a
-// github.com/avatars con el id/login del correo `noreply` de GitHub del commit: nunca el correo real
-// ni su hash (Gravatar). Sin foto, se muestran iniciales.
-// ¿hay sesión de GitHub? Con sesión se muestran fotos; sin ella, iniciales.
+const THEME_KEY = "grove-theme";
+const parseTheme = (v: string | null | undefined): ThemeMode => (v === "light" || v === "dark" || v === "system" ? v : "system");
+const readStoredTheme = (): ThemeMode => {
+  try { return parseTheme(localStorage.getItem(THEME_KEY)); }
+  catch { return "system"; }
+};
+
 // Errores de git por falta/rechazo de credenciales HTTPS (git corre sin terminal: no puede pedirlas).
 const OPS: Record<string, string> = { merge: "Fusión", "cherry-pick": "Cherry-pick", revert: "Revert", rebase: "Rebase" };
-// Ayuda: lista de temas a la izquierda y detalle a la derecha.
-type Topic = { id: string; icon: IconName; title: string; group: string; what: string; when: string; how: string; note?: string };
-const TOPICS: Topic[] = [
-  { id: "fetch", icon: "sync", group: "Sincronizar", title: "Fetch", what: "Pregunta a GitHub qué hay de nuevo y descarga esos datos, pero no cambia tu rama ni tus archivos. Gracias a eso Grove sabe cuántos commits tienes por subir (↑) o por traer (↓).", when: "Siempre que quieras saber si alguien subió algo. No tiene riesgo.", how: "Botón superior «Fetch origin», o ⌘/Ctrl+⇧+F. Grove también lo hace solo en segundo plano al abrir la app y al volver a ella." },
-  { id: "pull", icon: "arrowDown", group: "Sincronizar", title: "Pull", what: "Hace fetch y además trae esos commits a tu rama actual, fusionándolos con los tuyos.", when: "Cuando el botón superior dice «Pull origin» (hay commits nuevos en el remoto).", how: "Botón superior «Pull origin». Si hay conflictos se abre el diálogo para resolverlos.", note: "Si tienes cambios sin commitear en los mismos archivos, git puede negarse: haz commit o stash antes." },
-  { id: "push", icon: "arrowUp", group: "Sincronizar", title: "Push", what: "Sube tus commits locales a GitHub para que los vean los demás.", when: "Después de hacer commit, cuando el botón dice «Push origin».", how: "Botón superior «Push origin». Antes de subir, Grove comprueba que el remoto no tenga novedades; si las tiene, te ofrece hacer pull.", note: "«Forzar push» (--force-with-lease) solo sobrescribe el remoto si nadie subió nada desde tu último fetch." },
-  { id: "ff", icon: "arrowDown", group: "Sincronizar", title: "Avance rápido", what: "Si tu rama solo va por detrás del remoto (no tienes commits nuevos propios), traer los cambios es mover el puntero hacia delante: no hay fusión ni conflictos posibles.", when: "Es lo que usa «Actualizar grupo» para poner al día muchos repos a la vez sin riesgo.", how: "Botón de sincronizar (↻) en el encabezado de cada grupo de la lista de repositorios.", note: "Los repos con commits propios sin subir o con la rama divergida no se tocan: se avisa para revisarlos a mano." },
-  { id: "merge", icon: "gitMerge", group: "Ramas y commits", title: "Merge (fusionar)", what: "Une en tu rama actual todos los commits de otra rama que aún no tiene. Se crea un commit de fusión que junta ambos historiales.", when: "Cuando una rama terminó (una función, un arreglo) y quieres incorporarla a la principal.", how: "Abre el menú de ramas, pulsa el icono de fusionar junto a la rama que quieres traer y confirma. Estarás recibiendo en la rama actual.", note: "Si ambas ramas cambiaron las mismas líneas, se abre el diálogo de conflictos. Puedes abortar y todo vuelve a como estaba." },
-  { id: "cherry", icon: "cherry", group: "Ramas y commits", title: "Cherry-pick", what: "Copia UN commit concreto de otra rama a tu rama actual, como un commit nuevo. El original se queda donde estaba.", when: "Cuando necesitas solo un arreglo de otra rama sin traerte todo lo demás que tiene.", how: "1) Colócate en la rama que va a RECIBIR el commit.  2) En Historial, elige arriba la rama que tiene el commit.  3) Clic derecho en el commit → Cherry-pick.", note: "Por defecto solo ves lo que tu rama aún no tiene. Si el commit ya está en tu rama actual, el cherry-pick no tiene sentido y no se ofrece." },
-  { id: "revert", icon: "undo", group: "Ramas y commits", title: "Revert (revertir)", what: "Crea un commit nuevo que deshace los cambios de otro commit. No borra historial.", when: "Para deshacer algo que ya se subió y otros pueden tener. Es la forma segura de «echar atrás».", how: "En Historial (de la rama actual), clic derecho en el commit → Revertir este commit." },
-  { id: "undo", icon: "undo", group: "Ramas y commits", title: "Deshacer último commit", what: "Quita tu último commit local y devuelve sus cambios al área de cambios, con su mensaje listo para editar.", when: "Te equivocaste de mensaje o de archivos y todavía no lo subiste.", how: "Aparece bajo el commit recién hecho (Deshacer / Editar).", note: "Solo para commits que aún no subiste." },
-  { id: "rebase", icon: "arrowDown", group: "Sincronizar", title: "Pull con rebase", what: "En vez de crear un commit de fusión al traer cambios, reaplica tus commits locales encima de los del remoto. El historial queda en línea recta, más fácil de leer.", when: "Si tu equipo prefiere un historial lineal, o te molestan los commits «Merge branch…» al hacer pull.", how: "Menú desplegable junto al botón de sincronizar → «Pull con rebase». Si hay conflictos, el diálogo te los muestra uno a uno; con varios commits puede pedirte resolver más de una vez.", note: "Si ya habías subido esos commits y alguien más los usa, no reescribas su historia: en ese caso mejor el pull normal. Tus cambios sin commitear se guardan y se devuelven solos." },
-  { id: "compare", icon: "gitMerge", group: "Ramas y commits", title: "Comparar ramas", what: "Muestra qué cambia una rama respecto a otra: cuántos commits tiene de más o de menos y el diff de cada archivo, calculado desde su ancestro común (igual que un Pull Request).", when: "Antes de fusionar o de abrir un Pull Request, para ver qué le falta o qué le sobra a una rama.", how: "Menú de ramas → «Comparar ramas…», o ⌘/Ctrl+K → «Comparar ramas…». Elige base y rama a comparar; pulsa un archivo para ver su diff." },
-  { id: "hunk", icon: "diffModified", group: "Ramas y commits", title: "Elegir bloques y líneas", what: "En un archivo modificado puedes decidir qué entra al commit: línea a línea con la casilla de cada línea, o un bloque entero con la casilla de su cabecera «@@».", when: "Cuando un archivo mezcla cambios de dos cosas distintas y quieres commits separados.", how: "Pestaña Cambios → abre el archivo → marca o desmarca líneas o bloques. La casilla del bloque queda a medias si solo hay algunas líneas marcadas." },
-  { id: "palette", icon: "search", group: "Atajos", title: "Paleta de comandos", what: "Un buscador único para saltar a cualquier repositorio o rama y lanzar acciones (fetch, nueva rama, abrir en el editor…) escribiendo solo unas letras.", when: "Cuando tienes muchos repositorios o ramas y moverte por los menús es lento.", how: "Pulsa ⌘/Ctrl+K, escribe, muévete con ↑↓ y confirma con ⏎. Sin escribir nada, muestra primero las acciones y los repos con novedades." },
-  { id: "reflog", icon: "history", group: "Ramas y commits", title: "Recuperar (reflog)", what: "Git apunta todos los sitios donde ha estado HEAD. Aunque un reset, un borrado de rama o una operación abortada te haga «perder» commits, siguen ahí durante semanas.", when: "Hiciste un reset y te arrepentiste, borraste una rama por error o algo salió mal.", how: "Historial → «Recuperar…». Elige el punto al que quieres volver y pulsa «Crear rama…»: recuperas todo ese trabajo en una rama nueva sin tocar nada más." },
-  { id: "reset", icon: "undo", group: "Ramas y commits", title: "Volver a un commit (reset)", what: "Mueve la rama actual a un commit anterior. Puedes conservar los cambios de los commits quitados (vuelven a «Cambios») o descartarlos por completo.", when: "Quieres rehacer los últimos commits, o abandonar trabajo que no sirvió.", how: "Historial → clic derecho en el commit → «Volver a este commit…».", note: "«Descartar todo» también borra tus cambios sin commitear. Los commits quitados se pueden recuperar con «Recuperar». Si ya los subiste, tendrás que forzar el push." },
-  { id: "branchat", icon: "gitBranch", group: "Ramas y commits", title: "Crear rama desde un commit", what: "Crea una rama que empieza justo en un commit que elijas del historial, sin tener que estar en él.", when: "Quieres retomar trabajo desde un punto anterior o guardar un commit antes de tocar nada.", how: "Historial → clic derecho en el commit → «Crear rama aquí…». Puedes cambiar a ella al crearla." },
-  { id: "stale", icon: "gitBranch", group: "Ramas y commits", title: "Ramas obsoletas", what: "Ramas locales cuya versión en GitHub ya se borró (normalmente tras fusionar un Pull Request). Se quedan en tu equipo hasta que las limpies.", when: "Cuando el menú de ramas muestra «remota eliminada» o «sin fusionar».", how: "Menú de ramas → «Limpiar…». Las fusionadas vienen marcadas porque borrarlas no pierde nada; las «sin fusionar» tienen commits que no están en ninguna otra rama, así que no se marcan solas.", note: "Grove limpia solo los registros de worktrees cuya carpeta se borró. Si el worktree estaba en un disco o recurso de red desconectado, lo conserva y te lo avisa: solo lo olvida si tú lo pides." },
-  { id: "tag", icon: "tag", group: "Ramas y commits", title: "Tag (etiqueta)", what: "Una marca fija sobre un commit, normalmente para señalar versiones (v1.0.0). A diferencia de una rama, no se mueve.", when: "Al publicar una versión o querer volver a un punto concreto fácilmente.", how: "Historial → clic derecho en un commit → Crear tag aquí. Con mensaje es «anotado»; la casilla lo sube a origin." },
-  { id: "stash", icon: "archive", group: "Ramas y commits", title: "Stash", what: "Guarda tus cambios sin commitear en un cajón y deja la carpeta limpia, para poder recuperarlos después.", when: "Necesitas cambiar de rama o hacer pull y no quieres hacer commit de algo a medias.", how: "Botón «Stash» de la barra superior. Desde ahí también puedes aplicarlos o borrarlos." },
-  { id: "worktree", icon: "fileDirectory", group: "Ramas y commits", title: "Worktree", what: "Una segunda carpeta del mismo repositorio con otra rama abierta, para trabajar en dos ramas a la vez sin ir cambiando de una a otra.", when: "Tienes que atender un arreglo urgente sin tocar lo que llevas a medias.", how: "Botón de worktrees de la barra superior." },
-  { id: "conflict", icon: "warn", group: "Conflictos", title: "Conflictos", what: "Ocurren cuando dos versiones cambian las mismas líneas de un archivo y git no puede decidir solo cuál conservar.", when: "Pueden aparecer en un pull, merge, cherry-pick o revert.", how: "Se abre un diálogo: para cada archivo elige «Mía» (la versión de tu rama), «Suya» (la que llega) o «Ya resuelto» (si lo editaste a mano). Luego pulsa Concluir.", note: "Abortar cancela la operación y deja todo exactamente como estaba. Siempre es seguro." },
-  { id: "news", icon: "filter", group: "Repositorios", title: "Novedades", what: "Filtra la lista para ver solo los repos con algo pendiente: cambios sin commitear, commits por subir (↑) o por traer (↓).", when: "Para saber de un vistazo en qué repos tienes trabajo pendiente.", how: "Botón «Novedades» junto al filtro de la lista de repositorios." },
-  { id: "group", icon: "repo", group: "Repositorios", title: "Actualizar grupo", what: "Hace fetch de todos los repos de un grupo en paralelo y adelanta los que se pueden adelantar sin riesgo.", when: "Al empezar el día, para poner al día todos los proyectos de un cliente.", how: "Botón ↻ en el encabezado del grupo. Al terminar verás un resumen." },
-  { id: "keys", icon: "code", group: "Atajos", title: "Atajos de teclado", what: "⌘/Ctrl+⏎  Hacer commit\n⌘/Ctrl+⇧+P  Sincronizar (fetch, pull o push según el estado)\n⌘/Ctrl+⇧+F  Fetch\n⌘/Ctrl+1 / 2 / 3  Cambios / Historial / Pull Requests\nEsc  Cerrar el diálogo o menú abierto", when: "", how: "" },
-];
 // Puntuación de coincidencia para la paleta: subcadena (mejor cuanto antes empiece) o letras en orden; -1 = no coincide.
 function fuzzy(q: string, t: string): number {
   q = q.toLowerCase(); t = t.toLowerCase();
@@ -75,38 +65,6 @@ const OP_WHY: Record<string, string> = {
   rebase: "Se están reaplicando tus commits encima de los del remoto y uno de ellos toca las mismas líneas. «Mía» es tu commit; «Suya», lo que ya había en el remoto. Si tienes varios commits, puede pedirte resolver más de una vez.",
 };
 const AUTH_ERR = /could not read (Username|Password)|terminal prompts disabled|Authentication failed|Invalid username or password|HTTP Basic: Access denied/i;
-const [ghUserNow, setGhUserNow] = createSignal(false);
-// Tus propios commits (correo = el de tu git config) muestran tu foto de la sesión, aunque ese correo no esté vinculado en GitHub.
-// Se compara también por nombre (mismo autor con otro correo, p. ej. uno viejo); lo que GitHub resuelva por API manda sobre esto.
-const [selfAvatar, setSelfAvatar] = createSignal<{ email: string; name: string; url: string }>();
-const isSelf = (name: string, email?: string) => {
-  const me = selfAvatar();
-  if (!me) return false;
-  return (!!email && email.toLowerCase() === me.email) || (!!me.name && name.trim().toLowerCase() === me.name);
-};
-// correo -> foto devuelta por la API de GitHub (solo con sesión iniciada)
-const [apiAvatars, setApiAvatars] = createSignal<Record<string, string>>({});
-const ghAvatar = (email?: string): string | undefined => {
-  const m = /^(?:(\d+)\+)?([A-Za-z0-9-]+)@users\.noreply\.github\.com$/i.exec(email ?? "");
-  if (!m) return undefined;
-  return m[1] ? `https://avatars.githubusercontent.com/u/${m[1]}?s=96&v=4` : `https://github.com/${m[2]}.png?size=96`;
-};
-
-const hue = (s: string) => [...s].reduce((h, c) => (h * 31 + c.charCodeAt(0)) % 360, 7);
-function Avatar(props: { name: string; email?: string; size?: number; src?: string }) {
-  const [broken, setBroken] = createSignal(false);
-  const n = () => props.name.trim();
-  const ini = () => (n().split(/\s+/).map((w) => w[0]).slice(0, 2).join("") || "?").toUpperCase();
-  const sz = () => props.size ?? 24;
-  const url = () => (broken() ? undefined : (props.src ?? apiAvatars()[props.email ?? ""] ?? (isSelf(props.name, props.email) ? selfAvatar()!.url : undefined) ?? (ghUserNow() ? ghAvatar(props.email) : undefined)));
-  return (
-    <span class="avatar" title={n()} style={{ width: `${sz()}px`, height: `${sz()}px`, "font-size": `${Math.round(sz() * 0.42)}px`, background: `hsl(${hue(n())} 45% 38%)` }}>
-      <Show when={url()} fallback={ini()}>
-        <img src={url()} alt="" referrerpolicy="no-referrer" onError={() => setBroken(true)} />
-      </Show>
-    </span>
-  );
-}
 
 const ago = (s: number | null | undefined) => {
   if (!s) return "sin fetch aún";
@@ -122,25 +80,6 @@ const ago = (s: number | null | undefined) => {
 
 const when = (s: number) => ago(s);
 
-const LINE_H = 18; // 12px * 1.5, fijo: requisito de la lista virtual
-type DLine = { i: number; kind: "hunk" | "ctx" | "add" | "del" | "note"; old?: number; new?: number; text: string };
-// Convierte el diff unificado en filas con numeración (como GitHub Desktop); oculta la cabecera
-// de git. `i` conserva el índice original: es el que usan la selección por línea y el parche.
-function diffLines(text: string): DLine[] {
-  const out: DLine[] = [];
-  let o = 0, n = 0, inHunk = false;
-  text.split("\n").forEach((l, i) => {
-    const h = /^@@ -(\d+)(?:,\d+)? \+(\d+)/.exec(l);
-    if (h) { inHunk = true; o = +h[1]; n = +h[2]; out.push({ i, kind: "hunk", text: l }); }
-    else if (!inHunk || (l === "" && i === text.split("\n").length - 1)) return;
-    else if (l.startsWith("+")) out.push({ i, kind: "add", new: n++, text: l.slice(1) });
-    else if (l.startsWith("-")) out.push({ i, kind: "del", old: o++, text: l.slice(1) });
-    else if (l.startsWith("\\")) out.push({ i, kind: "note", text: l });
-    else out.push({ i, kind: "ctx", old: o++, new: n++, text: l.slice(1) });
-  });
-  return out;
-}
-
 // Proveedores con API compatible con OpenAI; elegir uno rellena URL y modelo (editables).
 const AI_PROVIDERS = [
   { name: "Groq (gratis)", base: "https://api.groq.com/openai/v1", model: "openai/gpt-oss-20b", keys: "https://console.groq.com/keys" },
@@ -150,144 +89,46 @@ const AI_PROVIDERS = [
   { name: "Ollama", base: "http://localhost:11434/v1", model: "", keys: "" },
 ];
 
-function DiffView(props: { text: string; checked?: (i: number) => boolean | undefined; onToggle?: (i: number) => void; hunk?: (i: number) => "all" | "some" | "none" | undefined; onHunk?: (i: number) => void }) {
-  let box!: HTMLDivElement;
-  const lines = createMemo(() => diffLines(props.text));
-  const width = createMemo(() => lines().reduce((m, l) => Math.max(m, l.text.length), 0));
-  const v = createVirtualizer({
-    get count() { return lines().length; },
-    getScrollElement: () => box,
-    estimateSize: () => LINE_H,
-    overscan: 30,
-  });
-  const gutter = () => (props.checked ? 28 : 0) + 88 + 20;
-  return (
-    <div class="diff" ref={box}>
-      <div style={{ height: `${v.getTotalSize()}px`, width: `calc(${width()}ch + ${gutter() + 24}px)`, "min-width": "100%", position: "relative" }}>
-        <For each={v.getVirtualItems()}>
-          {(r) => {
-            const l = () => lines()[r.index];
-            return (
-              <div class={`dl ${l().kind}`} style={{ position: "absolute", top: 0, left: 0, right: 0, height: `${LINE_H}px`, transform: `translateY(${r.start}px)` }}>
-                <Show when={l().kind !== "hunk"} fallback={<>
-                  <Show when={props.hunk?.(l().i)} keyed>
-                    {(st) => <span class="gut hunkgut"><input type="checkbox" title="Marcar o desmarcar todo este bloque" checked={st === "all"} ref={(el) => (el.indeterminate = st === "some")} onChange={() => props.onHunk!(l().i)} /></span>}
-                  </Show>
-                  <span class="htext">{l().text}</span>
-                </>}>
-                  <Show when={props.checked}>
-                    <span class="gut">
-                      <Show when={props.checked!(l().i) !== undefined}>
-                        <input type="checkbox" checked={props.checked!(l().i)} onChange={() => props.onToggle!(l().i)} />
-                      </Show>
-                    </span>
-                  </Show>
-                  <span class="num">{l().old ?? ""}</span><span class="num">{l().new ?? ""}</span>
-                  <span class="sign">{l().kind === "add" ? "+" : l().kind === "del" ? "−" : ""}</span>
-                  <span class="code">{l().text || " "}</span>
-                </Show>
-              </div>
-            );
-          }}
-        </For>
-      </div>
-    </div>
-  );
-}
-
-type Row = { kind: "hunk" | "ctx" | "chg"; l?: string; r?: string };
-// Empareja cada bloque de `-` con el `+` que le sigue (como GitHub Desktop en lado a lado).
-function splitRows(text: string): Row[] {
-  const rows: Row[] = [];
-  let dels: string[] = [], adds: string[] = [], inHunk = false;
-  const flush = () => {
-    for (let i = 0; i < Math.max(dels.length, adds.length); i++) rows.push({ kind: "chg", l: dels[i], r: adds[i] });
-    dels = []; adds = [];
-  };
-  for (const l of text.split("\n")) {
-    if (l.startsWith("@@")) { flush(); inHunk = true; rows.push({ kind: "hunk", l }); }
-    else if (!inHunk) continue;
-    else if (l.startsWith("-")) dels.push(l.slice(1));
-    else if (l.startsWith("+")) adds.push(l.slice(1));
-    else if (l.startsWith("\\")) continue;
-    else { flush(); if (l !== "") rows.push({ kind: "ctx", l: l.slice(1), r: l.slice(1) }); }
-  }
-  flush();
-  return rows;
-}
-
-function SplitView(props: { text: string }) {
-  let box!: HTMLDivElement;
-  const rows = createMemo(() => splitRows(props.text));
-  const v = createVirtualizer({
-    get count() { return rows().length; },
-    getScrollElement: () => box,
-    estimateSize: () => LINE_H,
-    overscan: 30,
-  });
-  return (
-    <div class="diff" ref={box}>
-      <div style={{ height: `${v.getTotalSize()}px`, position: "relative" }}>
-        <For each={v.getVirtualItems()}>
-          {(it) => {
-            const r = () => rows()[it.index];
-            return (
-              <div class="srow" style={{ transform: `translateY(${it.start}px)`, height: `${LINE_H}px` }}>
-                <Show when={r().kind !== "hunk"} fallback={<div class="dl hunk wide">{r().l}</div>}>
-                  <div class="dl half" classList={{ del: r().l !== undefined && r().kind === "chg", empty: r().l === undefined }}>{r().l ?? " "}</div>
-                  <div class="dl half" classList={{ add: r().r !== undefined && r().kind === "chg", empty: r().r === undefined }}>{r().r ?? " "}</div>
-                </Show>
-              </div>
-            );
-          }}
-        </For>
-      </div>
-    </div>
-  );
-}
-
-const IMG = /\.(png|jpe?g|gif|webp|svg)$/i;
-const isBinary = (t: string) => /^Binary files .* differ$/m.test(t);
-
-function ImageView(props: { repo: string; file: string }) {
-  const [v] = createResource(() => [props.repo, props.file] as const, ([r, f]) => commands.imageVersions(r, f));
-  return (
-    <div class="imgs">
-      <Show when={v.error}><p class="err">{String(v.error)}</p></Show>
-      <Show when={v()} keyed>
-        {(x) => (
-          <>
-            <figure><figcaption>Antes</figcaption><Show when={x[0]} fallback={<p class="muted">No existía</p>}><img src={x[0]!} /></Show></figure>
-            <figure><figcaption>Ahora</figcaption><Show when={x[1]} fallback={<p class="muted">Eliminada</p>}><img src={x[1]!} /></Show></figure>
-          </>
-        )}
-      </Show>
-    </div>
-  );
-}
-
-// Índices de líneas +/- dentro de hunks (lo que se puede elegir línea a línea).
-// Líneas elegibles agrupadas por bloque (clave: índice de su cabecera `@@`).
-const hunkLines = (text: string): Map<number, number[]> => {
-  const m = new Map<number, number[]>();
-  let h = -1;
-  text.split("\n").forEach((l, i) => {
-    if (l.startsWith("@@")) { h = i; m.set(h, []); }
-    else if (h >= 0 && (l.startsWith("+") || l.startsWith("-"))) m.get(h)!.push(i);
-  });
-  return m;
-};
-const selectable = (text: string): number[] => {
-  const out: number[] = [];
-  let inHunk = false;
-  text.split("\n").forEach((l, i) => {
-    if (l.startsWith("@@")) inHunk = true;
-    else if (inHunk && (l.startsWith("+") || l.startsWith("-"))) out.push(i);
-  });
-  return out;
-};
-
 export default function App() {
+  const [themeMode, setThemeMode] = createSignal<ThemeMode>(readStoredTheme());
+  const mqDark = typeof window !== "undefined" && window.matchMedia ? window.matchMedia("(prefers-color-scheme: dark)") : null;
+  const [sysDark, setSysDark] = createSignal(mqDark?.matches ?? false);
+  if (mqDark) {
+    const onMq = (e: MediaQueryListEvent) => setSysDark(e.matches);
+    mqDark.addEventListener("change", onMq);
+    onCleanup(() => mqDark.removeEventListener("change", onMq));
+  }
+  const effectiveTheme = (): "light" | "dark" => (themeMode() === "system" ? (sysDark() ? "dark" : "light") : (themeMode() as "light" | "dark"));
+  createEffect(() => {
+    const m = themeMode();
+    if (m === "light" || m === "dark") document.documentElement.dataset.theme = m;
+    else delete document.documentElement.dataset.theme;
+  });
+  let userTouchedTheme = false;
+  (commands as { theme?: () => Promise<string> }).theme?.()
+    .then((t) => {
+      if (userTouchedTheme) return;
+      if (t === "light" || t === "dark" || t === "system") {
+        try {
+          if (!localStorage.getItem(THEME_KEY) || t !== "system") {
+            setThemeMode(t);
+            localStorage.setItem(THEME_KEY, t);
+          }
+        } catch {
+          setThemeMode(t);
+        }
+      }
+    })
+    .catch(() => {});
+  function setTheme(m: ThemeMode) {
+    userTouchedTheme = true;
+    setThemeMode(m);
+    try { localStorage.setItem(THEME_KEY, m); } catch { /* preferencia de esta sesión */ }
+    (commands as { setTheme?: (theme: string) => Promise<null> }).setTheme?.(m).catch(() => {});
+  }
+  const [profileOpen, setProfileOpen] = createSignal(false);
+  const [navAvatarBroken, setNavAvatarBroken] = createSignal(false);
+
   const [repos, { refetch: reload }] = createResource(() => commands.listRepos());
   const [current, setCurrent] = createSignal<string>();
   const [menu, setMenu] = createSignal<"repo" | "branch" | "wt" | null>(null);
@@ -326,7 +167,7 @@ export default function App() {
   const fctxDo = async (f: () => unknown) => { setFctx(undefined); try { await f(); } catch (x) { setErr(String(x)); } };
   const absPath = (rel: string) => `${cur()}${sepOf(cur() ?? "")}${rel}`;
   const [filter, setFilter] = createSignal("");
-  const [tab, setTab] = createSignal<"changes" | "history" | "prs">("changes");
+  const [tab, setTab] = createSignal<"changes" | "history" | "prs" | "dev">("changes");
   const [file, setFile] = createSignal<string>();
   const [err, setErr] = createSignal("");
   const SIDE_KEY = "grove.side";
@@ -398,7 +239,8 @@ export default function App() {
   const [ghCode, setGhCode] = createSignal<{ user_code: string; verification_uri: string }>();
   let loginRun = 0; // invalida un sondeo en curso al cancelar
   createEffect(() => setGhUserNow(!!ghUser()));
-  commands.ghUser().then(setGhUser).catch(() => {});
+  createEffect(() => { ghUser()?.avatar_url; setNavAvatarBroken(false); });
+  commands.ghUser().then(setGhUser).catch(() => setGhUser(null));
   async function ghLogin() {
     setErr("");
     const run = ++loginRun;
@@ -461,6 +303,7 @@ export default function App() {
     () => (cur() && file() ? ([cur()!, file()!] as const) : undefined),
     ([p, f]) => commands.fileDiff(p, f),
   );
+  const activeDiffStats = createMemo(() => resolveDiffStats(changes()?.find((x) => x.path === file()), diff()));
   const included = createMemo(() => (changes() ?? []).filter((c) => !off().has(c.path)).map((c) => c.path));
   // Como GitHub Desktop: con un solo archivo marcado, resumen por defecto sin gastar IA.
   const autoSummary = createMemo(() => {
@@ -566,6 +409,7 @@ export default function App() {
   const onKey = (e: KeyboardEvent) => {
     if (e.key !== "Escape") return;
     if (prNew() && !prBusy()) setPrNew(false);
+    else if (profileOpen()) setProfileOpen(false);
     else if (syncMenu()) setSyncMenu(false);
     else if (ctx()) setCtx(undefined);
     else if (infoPath()) setInfoPath(undefined);
@@ -601,7 +445,7 @@ export default function App() {
   };
   window.addEventListener("keydown", onKey);
   onCleanup(() => window.removeEventListener("keydown", onKey));
-  // Atajos con Cmd (macOS) o Ctrl: ⏎ commit · ⇧P sincronizar (fetch/pull/push según el estado) · ⇧F fetch · 1/2/3 pestañas.
+  // Atajos con Cmd (macOS) o Ctrl: ⏎ commit · ⇧P sincronizar (fetch/pull/push según el estado) · ⇧F fetch · 1/2/3/4 pestañas.
   const onShortcut = (e: KeyboardEvent) => {
     if (!(e.metaKey || e.ctrlKey) || e.altKey) return;
     const k = e.key.toLowerCase();
@@ -610,7 +454,7 @@ export default function App() {
     if (k === "enter" && tab() === "changes" && finalSummary() && (included().length || amend()) && !committing()) doCommit();
     else if (e.shiftKey && k === "p" && !fetching()) doSync();
     else if (e.shiftKey && k === "f" && !fetching()) doSync(false, "fetch");
-    else if (!e.shiftKey && ["1", "2", "3"].includes(k)) setTab((["changes", "history", "prs"] as const)[+k - 1]);
+    else if (!e.shiftKey && ["1", "2", "3", "4"].includes(k)) setTab((["changes", "history", "prs", "dev"] as const)[+k - 1]);
     else return;
     e.preventDefault();
   };
@@ -627,6 +471,219 @@ export default function App() {
   const [prog, setProg] = createSignal<{ label: string; pct: number }>();
   const unp = listen<{ label: string; pct: number }>("net-progress", (e) => setProg(e.payload));
   onCleanup(() => unp.then((f) => f()));
+
+  // ---- Guardia pre-commit de secretos ----
+  const [secretFindings, setSecretFindings] = createSignal<SecretFinding[]>([]);
+  const [secretConfirm, setSecretConfirm] = createSignal(false);
+  let secretScanSeq = 0;
+  createEffect(() => {
+    const p = cur();
+    const files = included();
+    setSecretConfirm(false);
+    if (!p || !files.length || !devCmds.devScanSecrets) {
+      setSecretFindings([]);
+      return;
+    }
+    const seq = ++secretScanSeq;
+    devCmds
+      .devScanSecrets(p, files)
+      .then((res) => { if (seq === secretScanSeq) setSecretFindings(res ?? []); })
+      .catch(() => { if (seq === secretScanSeq) setSecretFindings([]); });
+  });
+  function uncheckSensitive() {
+    const paths = new Set(secretFindings().map((f) => f.path));
+    if (!paths.size) return;
+    setOff((prev) => new Set([...prev, ...paths]));
+    for (const p of paths) dropPartial(p);
+    setSecretConfirm(false);
+  }
+
+  // ---- Entorno y ejecutor de tareas (grove-dev) ----
+  const MAX_DEV_LOG_LINES = 500;
+  let devLogSeq = 1;
+  const [devRunsByWt, setDevRunsByWt] = createSignal<Record<string, DevRunInfo[]>>({});
+  const [devLogsByWt, setDevLogsByWt] = createSignal<Record<string, DevLogLine[]>>({});
+  const [devEnvBusy, setDevEnvBusy] = createSignal(false);
+  const [devTrustBusy, setDevTrustBusy] = createSignal(false);
+  const [devStartingTaskId, setDevStartingTaskId] = createSignal<string>();
+  const [devError, setDevError] = createSignal("");
+
+  const activeDevRuns = createMemo(() => (cur() ? (devRunsByWt()[normWtPath(cur()!)] ?? []) : []));
+  const activeDevLogs = createMemo(() => (cur() ? (devLogsByWt()[normWtPath(cur()!)] ?? []) : []));
+
+  function appendDevLog(wtKey: string, run_id: number, task_id: string, stream: DevLogLine["stream"], chunk: string) {
+    if (!chunk) return;
+    const normalized = chunk.replace(/\r\n/g, "\n").replace(/\r/g, "\n");
+    const endedWithNewline = normalized.endsWith("\n");
+    const parts = normalized.split("\n");
+    if (endedWithNewline) parts.pop();
+    if (!parts.length) return;
+
+    setDevLogsByWt((prev) => {
+      const existing = prev[wtKey] ?? [];
+      const next = existing.slice();
+      let idx = 0;
+      const last = next[next.length - 1];
+      if (last && !last.endedWithNewline && last.run_id === run_id && last.stream === stream) {
+        next[next.length - 1] = {
+          ...last,
+          text: last.text + parts[0],
+          endedWithNewline: parts.length > 1 || endedWithNewline,
+        };
+        idx = 1;
+      }
+      for (; idx < parts.length; idx++) {
+        const isLast = idx === parts.length - 1;
+        next.push({
+          id: devLogSeq++,
+          run_id,
+          task_id,
+          stream,
+          text: parts[idx],
+          endedWithNewline: isLast ? endedWithNewline : true,
+        });
+      }
+      return { ...prev, [wtKey]: next.length > MAX_DEV_LOG_LINES ? next.slice(-MAX_DEV_LOG_LINES) : next };
+    });
+  }
+
+  createEffect(() => {
+    const p = cur();
+    setDevError("");
+    if (!p || !devCmds.devRunningTasks) return;
+    const wtKey = normWtPath(p);
+    devCmds
+      .devRunningTasks(p)
+      .then((list) => setDevRunsByWt((prev) => ({ ...prev, [wtKey]: list ?? [] })))
+      .catch(() => {});
+  });
+
+  const undevOut = listen<DevOutputEvent>("dev-output", (e) => {
+    const p = e.payload;
+    const wtKey = normWtPath(p.worktree);
+    if (p.urls?.length) {
+      setDevRunsByWt((prev) => {
+        const list = prev[wtKey];
+        if (!list) return prev;
+        let changed = false;
+        const updated = list.map((r) => {
+          if (r.run_id !== p.run_id) return r;
+          const merged = [...r.urls];
+          for (const u of p.urls) {
+            if (!merged.includes(u)) { merged.push(u); changed = true; }
+          }
+          return changed ? { ...r, urls: merged } : r;
+        });
+        return changed ? { ...prev, [wtKey]: updated } : prev;
+      });
+    }
+    appendDevLog(wtKey, p.run_id, p.task_id, p.stream === "stderr" ? "stderr" : "stdout", p.chunk);
+  });
+  onCleanup(() => undevOut.then((f) => f()));
+
+  const undevExit = listen<DevExitEvent>("dev-exit", (e) => {
+    const p = e.payload;
+    const wtKey = normWtPath(p.worktree);
+    setDevRunsByWt((prev) => {
+      const list = prev[wtKey];
+      if (!list) return prev;
+      return { ...prev, [wtKey]: list.filter((r) => r.run_id !== p.run_id) };
+    });
+    const codeText = p.code === null || p.code === undefined ? "señal" : `código ${p.code}`;
+    appendDevLog(wtKey, p.run_id, p.task_id, p.success ? "info" : "err", `[finalizado ${p.task_id} · ${codeText}]\n`);
+    if (tab() === "dev") refDevPorts();
+  });
+  onCleanup(() => undevExit.then((f) => f()));
+
+  const [devReport, { refetch: refDevReport }] = createResource(
+    () => (tab() === "dev" && cur() ? cur() : undefined),
+    (p) => (devCmds.devInspect ? devCmds.devInspect(p) : Promise.resolve(undefined)),
+  );
+  const [devTrusted, { refetch: refDevTrusted, mutate: setDevTrustedMut }] = createResource(
+    () => (tab() === "dev" && cur() ? cur() : undefined),
+    (p) => (devCmds.devRepoTrusted ? devCmds.devRepoTrusted(p) : Promise.resolve(false)),
+  );
+  const [devPorts, { refetch: refDevPorts }] = createResource(
+    () => (tab() === "dev" && cur() ? cur() : undefined),
+    (p): Promise<LocalPortDto[]> =>
+      devCmds.devLocalPorts ? devCmds.devLocalPorts(p).catch(() => []) : Promise.resolve([]),
+  );
+
+  async function initDevEnv() {
+    const p = cur();
+    if (!p || !devCmds.devInitEnv || devEnvBusy()) return;
+    setDevEnvBusy(true); setDevError("");
+    try {
+      const tpl = await devCmds.devInitEnv(p);
+      setNote(`Archivo .env creado desde ${tpl}.`);
+      refDevReport();
+      refetch();
+    } catch (e) {
+      setDevError(String(e));
+    }
+    setDevEnvBusy(false);
+  }
+
+  async function trustActiveRepo() {
+    const p = cur();
+    if (!p || !devCmds.devSetRepoTrusted || devTrustBusy()) return;
+    setDevTrustBusy(true); setDevError("");
+    try {
+      await devCmds.devSetRepoTrusted(p, true);
+      setDevTrustedMut(true);
+      refDevTrusted();
+    } catch (e) {
+      setDevError(String(e));
+    }
+    setDevTrustBusy(false);
+  }
+
+  async function startDevTask(task: DevTask) {
+    const p = cur();
+    if (!p || !devCmds.devStartTask || devStartingTaskId()) return;
+    setDevStartingTaskId(task.id); setDevError("");
+    try {
+      const info = await devCmds.devStartTask(p, task.id);
+      const wtKey = normWtPath(info.worktree || p);
+      setDevRunsByWt((prev) => {
+        const list = prev[wtKey] ?? [];
+        if (list.some((r) => r.run_id === info.run_id)) return prev;
+        return { ...prev, [wtKey]: [...list, info] };
+      });
+      appendDevLog(wtKey, info.run_id, info.task_id, "info", `[iniciado ${info.label} · PID ${info.pid}]\n`);
+    } catch (e) {
+      setDevError(String(e));
+    }
+    setDevStartingTaskId(undefined);
+  }
+
+  async function stopDevTask(runId: number) {
+    if (!devCmds.devStopTask) return;
+    setDevError("");
+    try {
+      await devCmds.devStopTask(runId);
+    } catch (e) {
+      setDevError(String(e));
+    }
+  }
+
+  async function stopAllDevWorktree() {
+    const list = activeDevRuns();
+    if (!list.length || !devCmds.devStopTask) return;
+    setDevError("");
+    try {
+      await Promise.all(list.map((r) => devCmds.devStopTask!(r.run_id)));
+    } catch (e) {
+      setDevError(String(e));
+    }
+  }
+
+  function clearDevLogs() {
+    const p = cur();
+    if (!p) return;
+    setDevLogsByWt((prev) => ({ ...prev, [normWtPath(p)]: [] }));
+  }
+
   const autoOff = new Set<string>(); // archivos que se desmarcaron solos: si los marcas tú, no se vuelven a desmarcar
   createEffect(() => { cur(); setJustCommitted(undefined); setOff(new Set<string>()); autoOff.clear(); setPartial(new Map()); seen.clear(); setSummary(""); setBody(""); setAmend(false); });
   // `.DS_Store` llega desmarcado: si se escapó uno, no entra al commit salvo que lo marques a propósito.
@@ -640,11 +697,15 @@ export default function App() {
   });
 
   async function doCommit() {
+    if (secretFindings().length > 0 && !secretConfirm()) {
+      setSecretConfirm(true);
+      return;
+    }
     setCommitting(true); setErr("");
     try {
       await commands.commit(cur()!, included().map((f) => ({ file: f, lines: partial().has(f) ? [...partial().get(f)!] : null })), finalSummary(), body(), amend());
       setJustCommitted(finalSummary()); // antes de limpiar el formulario
-      setSummary(""); setBody(""); setFile(undefined); setAmend(false); setPartial(new Map());
+      setSummary(""); setBody(""); setFile(undefined); setAmend(false); setPartial(new Map()); setSecretConfirm(false);
     } catch (e) { setErr(String(e)); }
     setCommitting(false);
     refetch(); refHistory(); refSync(); // el botón superior pasa a «Push origin» al haber commits por subir
@@ -730,7 +791,7 @@ export default function App() {
   const [confirmDel, setConfirmDel] = createSignal<Confirm>();
   async function wtRemove(path: string, force: boolean) {
     setErr("");
-    try { await commands.wtRemove(cur()!, path, force); refTrees(); }
+    try { await commands.wtRemove(cur()!, path, force); setMenu(null); refTrees(); }
     catch (e) {
       if (force) { setErr(String(e)); return; }
       // Sin forzar git se niega si hay cambios sin commitear: se vuelve a preguntar, avisando de lo que se pierde.
@@ -812,7 +873,7 @@ export default function App() {
       let behind = false;
       if (k === "push" && !force) { setFetched(await commands.fetch(cur()!)); behind = !!(await commands.syncState(cur()!)).behind; }
       if (behind) quietUntil = Date.now() + 2500;
-      else if (k === "pull") await commands.pull(cur()!);
+      else if (k === "pull") await runPull();
       else if (k === "push") { await commands.push(cur()!, force); offerPr(); }
       else setFetched(await commands.fetch(cur()!));
       if (k !== "fetch") { setFetched(await commands.lastFetched(cur()!)); refetch(); refHistory(); refBranch(); }
@@ -825,9 +886,50 @@ export default function App() {
     }
     setFetching(false); setProg(undefined); refSync();
   }
+  // Pull con cambios sin commitear: en vez de un error, un diálogo con las salidas (commit con IA, commit o stash).
+  const DIRTY = /overwritten|local changes|unstaged|uncommitted|commit or stash|stash them/i;
+  type PullDlg = { step: "choose" | "form" | "info"; note?: string; busy?: boolean };
+  const [pullDlg, setPullDlg] = createSignal<PullDlg>();
+  const [pdSummary, setPdSummary] = createSignal("");
+  const [pdBody, setPdBody] = createSignal("");
+  /** `true` si se hizo el pull; `false` si abrió el diálogo por cambios locales. */
+  async function runPull() {
+    try { await commands.pull(cur()!); return true; }
+    catch (e) {
+      if ((changes()?.length ?? 0) > 0 && DIRTY.test(String(e))) { setPdSummary(""); setPdBody(""); setPullDlg({ step: "choose" }); return false; }
+      throw e;
+    }
+  }
+  const pullRefresh = async () => { try { setFetched(await commands.lastFetched(cur()!)); } catch { /* sin fetch registrado */ } refetch(); refHistory(); refBranch(); refSync(); refStash(); };
+  async function commitAllAndPull(summary: string, body: string) {
+    try {
+      await commands.commit(cur()!, (changes() ?? []).map((c) => ({ file: c.path, lines: null })), summary, body, false);
+      await commands.pull(cur()!);
+      setPullDlg(undefined);
+    } catch (e) { setPullDlg(undefined); setErr(String(e)); }
+    await pullRefresh();
+  }
+  async function pullCommitAi() {
+    setPullDlg({ step: "choose", busy: true });
+    let m;
+    try { m = await commands.aiCommitMessage(cur()!, (changes() ?? []).map((c) => c.path)); }
+    catch { setPdSummary(""); setPdBody(""); setPullDlg({ step: "form", note: "La IA no pudo redactar el mensaje esta vez. Escribe el título y la descripción para continuar." }); return; }
+    await commitAllAndPull(m.summary, m.body);
+  }
+  async function pullStash() {
+    setPullDlg({ step: "choose", busy: true });
+    try { await commands.stashPush(cur()!, "Antes de traer cambios de origin"); await commands.pull(cur()!); }
+    catch (e) {
+      try { await commands.stashOp(cur()!, 0, "pop"); } catch { /* quedan guardados en el stash */ }
+      setPullDlg(undefined); setErr(String(e)); await pullRefresh(); return;
+    }
+    try { await commands.stashOp(cur()!, 0, "pop"); setPullDlg(undefined); }
+    catch { setPullDlg({ step: "info", note: "Ya trajimos lo nuevo de origin. Tus cambios siguen guardados en el stash porque chocan con lo traído: aplícalos desde Stash cuando quieras." }); }
+    await pullRefresh();
+  }
   async function pullThenClose() {
     setRejected(false); setFetching(true); setProg(undefined); setErr("");
-    try { await commands.pull(cur()!); refetch(); refHistory(); refBranch(); } catch (e) { setErr(String(e)); }
+    try { if (await runPull()) { refetch(); refHistory(); refBranch(); } } catch (e) { setErr(String(e)); }
     setFetching(false); setProg(undefined); refSync();
   }
   // ---- Pull Requests ----
@@ -863,10 +965,35 @@ export default function App() {
   }
   const [prView, setPrView] = createSignal<"files" | "talk">("files");
   createEffect(() => { prSel(); setPrView("files"); });
-  const [checks] = createResource(
+  const [checks, { refetch: refChecks }] = createResource(
     () => (tab() === "prs" && cur() && prd()?.head_sha ? ([cur()!, prd()!.head_sha] as const) : undefined),
     ([p, sha]) => commands.prChecks(p, sha).catch(() => []),
   );
+  const [rerunning, setRerunning] = createSignal(false);
+  const [rerunMsg, setRerunMsg] = createSignal("");
+  let rerunTimer: ReturnType<typeof setTimeout> | undefined;
+  createEffect(() => { prSel(); prd()?.head_sha; setRerunMsg(""); });
+  onCleanup(() => { if (rerunTimer) clearTimeout(rerunTimer); });
+
+  async function rerunFailedChecks(sha: string) {
+    const p = cur();
+    if (!p || !sha || !commands.prRerunFailed || rerunning()) return;
+    setRerunning(true); setErr(""); setRerunMsg("");
+    try {
+      const count = Number((await commands.prRerunFailed(p, sha)) ?? 0);
+      const msg = count > 0
+        ? `Relanzado${count === 1 ? "" : "s"} ${count} ${count === 1 ? "workflow fallido" : "workflows fallidos"}.`
+        : "No se encontraron workflows fallidos para relanzar.";
+      setRerunMsg(msg);
+      setNote(msg);
+      if (rerunTimer) clearTimeout(rerunTimer);
+      rerunTimer = setTimeout(() => setRerunMsg(""), 6000);
+      await refChecks();
+    } catch (e) {
+      setErr(String(e));
+    }
+    setRerunning(false);
+  }
   const [comments, { refetch: refComments }] = createResource(() => (tab() === "prs" && cur() && prSel() !== undefined ? ([cur()!, prSel()!] as const) : undefined), ([p, n]) => commands.prComments(p, n));
   const [newComment, setNewComment] = createSignal("");
   const sendComment = (n: number) => prAct(async () => { await commands.prComment(cur()!, n, newComment()); setNewComment(""); refComments(); });
@@ -973,7 +1100,6 @@ export default function App() {
   const [sides] = createResource(() => (resolveOpen() && previewFile() ? ([cur()!, previewFile()!] as const) : undefined), ([p, f]) => commands.conflictSides(p, f));
   createEffect(() => { if (!resolveOpen()) setPreviewFile(undefined); });
   const [helpOpen, setHelpOpen] = createSignal(false);
-  const [helpSel, setHelpSel] = createSignal(TOPICS[0].id);
   // Cherry-pick y revert explican qué van a hacer antes de la primera vez (se puede silenciar).
   const [opAsk, setOpAsk] = createSignal<{ kind: "pick" | "revert"; id: string; from?: string }>();
   const skipKey = "grove.skipOpAsk";
@@ -1125,7 +1251,7 @@ export default function App() {
       e.list.push(r);
       g.set(k, e);
     }
-    if (!filter()) for (const n of knownGroups()) if (!g.has(n)) g.set(n, { custom: true, list: [] });
+    if (!filter() && !onlyNews()) for (const n of knownGroups()) if (!g.has(n)) g.set(n, { custom: true, list: [] });
     // grupos propios primero, luego dueños del remoto, "Otros" al final
     const rank = ([k, v]: [string, { custom: boolean }]) => (v.custom ? 0 : k === "Otros" ? 2 : 1);
     const sorted = [...g.entries()].sort((a, b) => rank(a) - rank(b) || a[0].localeCompare(b[0]));
@@ -1156,7 +1282,15 @@ export default function App() {
     try { await commands.setRepoMeta(e.path, e.alias, e.group); setEditRepo(undefined); await reload(); } catch (x) { setErr(String(x)); }
   }
 
-  const menuLeft = () => (menu() === "repo" ? 0 : menu() === "wt" ? side() : side() + 230);
+  let repoBtn!: HTMLButtonElement;
+  let wtBtn!: HTMLButtonElement;
+  let branchBtn!: HTMLButtonElement;
+  const menuLeft = () => {
+    const el = menu() === "repo" ? repoBtn : menu() === "wt" ? wtBtn : branchBtn;
+    const w = menu() === "branch" ? 365 : menu() === "repo" ? Math.min(side(), 380) : 330;
+    const raw = el ? el.getBoundingClientRect().left : (menu() === "repo" ? 0 : menu() === "wt" ? side() : side() + 230);
+    return Math.max(8, Math.min(raw, window.innerWidth - w - 8));
+  };
   // Se decide con el último dato conocido, también mientras carga: así al cambiar de repo no parpadea «Selecciona un archivo» antes de «No hay cambios».
   const emptyChanges = () => !!changes.latest && !changes.latest.length;
   // path -> privado (true) / público (false); ausente = no se sabe (no es GitHub o sin red)
@@ -1250,23 +1384,27 @@ export default function App() {
   );
 
   // ---- Paleta de comandos (⌘/Ctrl+K): saltar a un repo o rama y lanzar acciones escribiendo unas letras ----
+  let palInput: HTMLInputElement | undefined;
   const [palOpen, setPalOpen] = createSignal(false);
   const [palQ, setPalQ] = createSignal("");
   const [palIdx, setPalIdx] = createSignal(0);
   const [palBranches] = createResource(() => (palOpen() ? cur() : undefined), (p) => commands.branches(p));
-  const openPal = () => { setPalQ(""); setPalIdx(0); setPalOpen(true); };
+  const openPal = () => { setProfileOpen(false); setMenu(null); setSyncMenu(false); setPalQ(""); setPalIdx(0); setPalOpen(true); queueMicrotask(() => palInput?.focus()); };
   const palItems = createMemo<PalItem[]>(() => {
     if (!palOpen()) return [];
     const q = palQ().trim(), has = !!cur();
-    const go = (t: "changes" | "history" | "prs") => () => setTab(t);
+    const mod = isMac ? "⌘" : "Ctrl+";
+    const shiftMod = isMac ? "⌘⇧" : "Ctrl+⇧+";
+    const go = (t: "changes" | "history" | "prs" | "dev") => () => setTab(t);
     const actions: PalItem[] = [
       ...(has ? [
-        { id: "a-sync", group: "Acciones", icon: "sync", label: "Sincronizar (fetch, pull o push según el estado)", hint: "⌘⇧P", run: () => doSync() },
-        { id: "a-fetch", group: "Acciones", icon: "sync", label: "Fetch origin", hint: "⌘⇧F", run: () => doSync(false, "fetch") },
+        { id: "a-sync", group: "Acciones", icon: "sync", label: "Sincronizar (fetch, pull o push según el estado)", hint: `${shiftMod}P`, run: () => doSync() },
+        { id: "a-fetch", group: "Acciones", icon: "sync", label: "Fetch origin", hint: `${shiftMod}F`, run: () => doSync(false, "fetch") },
         { id: "a-branch", group: "Acciones", icon: "gitBranch", label: "Nueva rama…", run: () => { setNewBranch(""); setCreating(true); } },
-        { id: "a-changes", group: "Acciones", icon: "diffModified", label: "Ir a Cambios", hint: "⌘1", run: go("changes") },
-        { id: "a-history", group: "Acciones", icon: "history", label: "Ir a Historial", hint: "⌘2", run: go("history") },
-        { id: "a-prs", group: "Acciones", icon: "gitMerge", label: "Ir a Pull Requests", hint: "⌘3", run: go("prs") },
+        { id: "a-changes", group: "Acciones", icon: "diffModified", label: "Ir a Cambios", hint: `${mod}1`, run: go("changes") },
+        { id: "a-history", group: "Acciones", icon: "history", label: "Ir a Historial", hint: `${mod}2`, run: go("history") },
+        { id: "a-prs", group: "Acciones", icon: "gitMerge", label: "Ir a Pull Requests", hint: `${mod}3`, run: go("prs") },
+        { id: "a-dev", group: "Acciones", icon: "terminal", label: "Ir a Entorno", hint: `${mod}4`, run: go("dev") },
         { id: "a-stash", group: "Acciones", icon: "archive", label: "Ver stashes", run: () => { setTab("changes"); setStashSel(undefined); setStashEdit(undefined); refStash(); setStashMode(true); } },
         { id: "a-compare", group: "Acciones", icon: "gitMerge", label: "Comparar ramas…", run: () => openCompare() },
         { id: "a-reflog", group: "Acciones", icon: "history", label: "Recuperar commits perdidos (reflog)…", run: () => { setTab("history"); setReflogOpen(true); } },
@@ -1279,6 +1417,12 @@ export default function App() {
       { id: "a-news", group: "Acciones", icon: "filter", label: onlyNews() ? "Mostrar todos los repositorios" : "Mostrar solo repos con novedades", run: () => { setOnlyNews(!onlyNews()); setMenu("repo"); } },
       { id: "a-help", group: "Acciones", icon: "help", label: "Ayuda", run: () => setHelpOpen(true) },
     ];
+    const themeActions: PalItem[] = [
+      { id: "a-theme-toggle", group: "Apariencia", icon: effectiveTheme() === "dark" ? "sun" : "moon", label: effectiveTheme() === "dark" ? "Cambiar a tema claro" : "Cambiar a tema oscuro", run: () => setTheme(effectiveTheme() === "dark" ? "light" : "dark") },
+      { id: "a-theme-dark", group: "Apariencia", icon: "moon", label: "Tema: Oscuro", hint: themeMode() === "dark" ? "Activo" : "", run: () => setTheme("dark") },
+      { id: "a-theme-light", group: "Apariencia", icon: "sun", label: "Tema: Claro", hint: themeMode() === "light" ? "Activo" : "", run: () => setTheme("light") },
+      { id: "a-theme-sys", group: "Apariencia", icon: "monitor", label: "Tema: Sistema", hint: themeMode() === "system" ? "Activo" : "", run: () => setTheme("system") },
+    ];
     const repoItems: PalItem[] = (repos() ?? []).map((r) => {
       const o = ov()?.find((x) => x.path === r.path);
       const hint = [o?.changes ? `● ${o.changes}` : "", o?.ahead ? `↑${o.ahead}` : "", o?.behind ? `↓${o.behind}` : "", r.group || r.owner || ""].filter(Boolean).join("  ");
@@ -1289,7 +1433,7 @@ export default function App() {
       ? list.map((i) => [fuzzy(q, i.label + " " + (i.hint ?? "")), i] as const).filter(([sc]) => sc >= 0).sort((a, b) => b[0] - a[0]).slice(0, max).map(([, i]) => i)
       : list.slice(0, max));
     const news = (it: PalItem) => (it.hint?.match(/[●↑↓]/) ? 0 : 1); // sin búsqueda: primero los repos con novedades
-    return [...rank(actions, q ? 6 : 8), ...rank(q ? repoItems : [...repoItems].sort((a, b) => news(a) - news(b)), 8), ...rank(branchItems, 8)];
+    return [...rank(actions, q ? 6 : 8), ...rank(themeActions, q ? 4 : 1), ...rank(q ? repoItems : [...repoItems].sort((a, b) => news(a) - news(b)), 8), ...rank(branchItems, 8)];
   });
   const palRun = (it?: PalItem) => { if (!it) return; setPalOpen(false); it.run(); };
   createEffect(() => { palQ(); setPalIdx(0); });
@@ -1300,34 +1444,40 @@ export default function App() {
     else if (e.key === "Enter") { palRun(palItems()[palIdx()]); e.preventDefault(); }
   };
 
+  const navInitials = () => initialsOf(ident()?.[0] || ghUser()?.login || "", "GH");
+
   return (
     <div class="app" style={{ "--side": `${side()}px` }}>
       <header class="toolbar">
-        <button class="tbtn repo" classList={{ open: menu() === "repo" }} onClick={() => setMenu(menu() === "repo" ? null : "repo")}>
-          <Icon name={cur() ? repoIcon(cur()!) : "repo"} size={20} />
+        <div class="tb-brand">
+          <img src="/grove-logo.png" class="tb-logo" alt="Grove" />
+          <span class="tb-title">Grove</span>
+        </div>
+        <button ref={repoBtn} class="tbtn repo" classList={{ open: menu() === "repo" }} onClick={() => { setProfileOpen(false); setMenu(menu() === "repo" ? null : "repo"); }}>
+          <Icon name={cur() ? repoIcon(cur()!) : "repo"} size={18} />
           <span class="t"><small>Repositorio actual</small><b>{cur() ? label(cur()!) : "Ninguno"}</b></span>
           <Icon name={menu() === "repo" ? "triangleUp" : "triangleDown"} class="chev" />
         </button>
-        <button class="tbtn wt" classList={{ open: menu() === "wt" }} disabled={!cur()} onClick={() => setMenu(menu() === "wt" ? null : "wt")}>
-          <Icon name="fileDirectory" size={20} />
+        <button ref={wtBtn} class="tbtn wt" classList={{ open: menu() === "wt" }} disabled={!cur()} onClick={() => { setProfileOpen(false); setMenu(menu() === "wt" ? null : "wt"); }}>
+          <Icon name="fileDirectory" size={18} />
           <span class="t"><small>Worktree actual</small><b>{cur() ? name(cur()!) : "—"}</b></span>
           <Icon name={menu() === "wt" ? "triangleUp" : "triangleDown"} class="chev" />
         </button>
-        <button class="tbtn branch" classList={{ open: menu() === "branch" }} disabled={!cur()} onClick={() => setMenu(menu() === "branch" ? null : "branch")}>
-          <Icon name="gitBranch" size={20} />
+        <button ref={branchBtn} class="tbtn branch" classList={{ open: menu() === "branch" }} disabled={!cur()} onClick={() => { setProfileOpen(false); setMenu(menu() === "branch" ? null : "branch"); }}>
+          <Icon name="gitBranch" size={18} />
           <span class="t"><small>Rama actual</small><b>{branch() ?? "—"}</b></span>
           <Icon name={menu() === "branch" ? "triangleUp" : "triangleDown"} class="chev" />
         </button>
         <div class="tbsplit">
           <button class="tbtn fetch" disabled={!cur() || fetching()} onClick={() => doSync()}>
-            <span classList={{ spin: fetching() }}><Icon name={fetching() ? "sync" : syncAct().icon} size={20} /></span>
+            <span classList={{ spin: fetching() }}><Icon name={fetching() ? "sync" : syncAct().icon} size={18} /></span>
             <span class="t"><b>{syncAct().title}</b><small>{fetching() ? (prog() ? `${prog()!.label} ${prog()!.pct}%` : "Trabajando…") : syncAct().sub}</small></span>
             <Show when={!fetching() && (sync()?.ahead || sync()?.behind)}>
               <span class="sbadge">{sync()!.ahead ? `${sync()!.ahead}↑` : ""}{sync()!.ahead && sync()!.behind ? " " : ""}{sync()!.behind ? `${sync()!.behind}↓` : ""}</span>
             </Show>
           </button>
           <Show when={sync()?.has_origin}>
-            <button class="tbtn fmore" title="Más acciones" disabled={!cur() || fetching()} onClick={() => setSyncMenu(!syncMenu())}><Icon name="triangleDown" size={14} /></button>
+            <button class="tbtn fmore" title="Más acciones" disabled={!cur() || fetching()} onClick={() => { setProfileOpen(false); setSyncMenu(!syncMenu()); }}><Icon name="triangleDown" size={14} /></button>
           </Show>
           <Show when={syncMenu() && sync()?.has_origin}>
             <div class="scrim" onClick={() => setSyncMenu(false)} />
@@ -1344,12 +1494,60 @@ export default function App() {
             </div>
           </Show>
         </div>
-        <button class="tbtn stash" classList={{ open: stashMode() }} disabled={!cur()} onClick={() => { setTab("changes"); setStashSel(undefined); setStashEdit(undefined); refStash(); setStashMode(!stashMode()); }}>
-          <Icon name="archive" size={20} />
+        <button class="tbtn stash" classList={{ open: stashMode() }} disabled={!cur()} onClick={() => { setProfileOpen(false); setTab("changes"); setStashSel(undefined); setStashEdit(undefined); refStash(); setStashMode(!stashMode()); }}>
+          <Icon name="archive" size={18} />
           <span class="t"><b>Stash</b><small>{stashes()?.length ? `${stashes()!.length} ${stashes()!.length === 1 ? "guardado" : "guardados"}` : "Sin guardados"}</small></span>
         </button>
-        <button class="tbtn help" title="Ayuda: qué hace cada cosa" aria-label="Ayuda" onClick={() => setHelpOpen(true)}><Icon name="help" size={20} /></button>
+        <div class="tb-right">
+          <button class="cmd-pill" title={`Paleta de comandos (${isMac ? "⌘K" : "Ctrl+K"})`} onClick={openPal}>
+            <Icon name="search" size={14} />
+            <span>Buscar…</span>
+            <kbd>{isMac ? "⌘K" : "Ctrl+K"}</kbd>
+          </button>
+          <button
+            class="theme-pill"
+            title={effectiveTheme() === "dark" ? "Cambiar a tema claro" : "Cambiar a tema oscuro"}
+            aria-label={effectiveTheme() === "dark" ? "Cambiar a tema claro" : "Cambiar a tema oscuro"}
+            onClick={() => setTheme(effectiveTheme() === "dark" ? "light" : "dark")}
+          >
+            <Icon name={effectiveTheme() === "dark" ? "sun" : "moon"} size={15} />
+            <span>{effectiveTheme() === "dark" ? "Oscuro" : "Claro"}</span>
+          </button>
+          <button class="help-pill" title="Ayuda: qué hace cada cosa" aria-label="Ayuda" onClick={() => setHelpOpen(true)}>
+            <Icon name="help" size={16} />
+          </button>
+          <button
+            class="avatar-btn"
+            classList={{ open: profileOpen() }}
+            title={ghUser() ? `@${ghUser()!.login} · Cuenta y preferencias` : (ident()?.[0] || "Cuenta y preferencias")}
+            aria-label="Cuenta y preferencias"
+            aria-expanded={profileOpen()}
+            onClick={() => { setMenu(null); setSyncMenu(false); setProfileOpen((v) => !v); }}
+          >
+            <Show when={ghUser()?.avatar_url && !navAvatarBroken()} fallback={<span>{navInitials()}</span>}>
+              <img src={ghUser()!.avatar_url} alt={ghUser()!.login} referrerpolicy="no-referrer" onError={() => setNavAvatarBroken(true)} />
+            </Show>
+          </button>
+        </div>
       </header>
+      <ProfilePopover
+        open={profileOpen()}
+        onClose={() => setProfileOpen(false)}
+        ghUser={ghUser()}
+        ghCodeActive={!!ghCode()}
+        ident={ident()}
+        hasRepo={!!cur()}
+        themeMode={themeMode()}
+        onTheme={setTheme}
+        onOpenProfile={() => ghUser() && openUrl(`https://github.com/${ghUser()!.login}`)}
+        onOpenPrs={() => setTab("prs")}
+        onOpenClone={openClone}
+        onLogin={ghLogin}
+        onLogout={ghLogout}
+        onOpenAi={openAiDlg}
+        onOpenRepoInfo={() => cur() && setInfoPath(cur()!)}
+        onOpenHelp={() => setHelpOpen(true)}
+      />
 
       <Show when={menu()}>
         <div class="scrim" onClick={() => { setMenu(null); setCreating(false); setRenaming(undefined); }} />
@@ -1372,7 +1570,7 @@ export default function App() {
             </div>
             <Show when={newGroupOpen()}>
               <div class="ftop gnew">
-                <div class="fsearch"><Icon name="fileDirectory" /><input autofocus placeholder="Nombre del grupo" value={groupName()} onInput={(e) => setGroupName(e.currentTarget.value)}
+                <div class="fsearch"><Icon name="fileDirectory" /><input ref={focusOnMount} placeholder="Nombre del grupo" value={groupName()} onInput={(e) => setGroupName(e.currentTarget.value)}
                   onKeyDown={(e) => { if (e.key === "Enter") createGroup(); if (e.key === "Escape") { e.stopPropagation(); setNewGroupOpen(false); } }} /></div>
                 <button class="btn primary" disabled={!groupName().trim()} onClick={createGroup}>Crear</button>
               </div>
@@ -1411,7 +1609,7 @@ export default function App() {
               when={!renaming()}
               fallback={
                 <div class="ftop">
-                  <div class="fsearch"><Icon name="gitBranch" /><input autofocus placeholder="Nombre de la rama" value={newBranch()} onInput={(e) => setNewBranch(e.currentTarget.value)} onKeyDown={(e) => e.key === "Enter" && (renaming() ? renameBranch() : createBranch())} /></div>
+                  <div class="fsearch"><Icon name="gitBranch" /><input ref={focusOnMount} placeholder="Nombre de la rama" value={newBranch()} onInput={(e) => setNewBranch(e.currentTarget.value)} onKeyDown={(e) => e.key === "Enter" && (renaming() ? renameBranch() : createBranch())} /></div>
                   <button class="btn primary" disabled={!newBranch().trim()} onClick={() => (renaming() ? renameBranch() : createBranch())}>{renaming() ? "Renombrar" : "Crear"}</button>
 
                 </div>
@@ -1451,7 +1649,7 @@ export default function App() {
                   <div class="li fo" classList={{ sel: w.path === cur() }} onClick={() => pick(w.path)}>
                     <Icon name="fileDirectory" />
                     <span class="grow ellip" title={w.path}>{w.branch ?? "(HEAD desacoplado)"}</span>
-                    <small class="when ellip" style={{ "max-width": "140px" }}>{name(w.path)}</small>
+                    <small class="when ellip wt-name">{name(w.path)}</small>
                     <Show when={i() > 0 && w.path !== cur()}>
                       <button class="ibtn danger" title="Quitar worktree" onClick={(e) => { e.stopPropagation(); askWtRemove(w); }}><Icon name="trash" size={14} /></button>
                     </Show>
@@ -1488,6 +1686,49 @@ export default function App() {
             <button class="btn danger" onClick={doDiscard}>Descartar cambios</button>
           </div>
         </div>
+      </Show>
+
+      <Show when={pullDlg()}>
+        {(d) => (<>
+          <div class="scrim dim" onClick={() => !d().busy && setPullDlg(undefined)} />
+          <div class="dialog">
+            <Show when={d().step === "choose"}>
+              <h2>Tienes cambios sin guardar</h2>
+              <p>Para traer lo nuevo de origin sin perder nada, elige qué hacer con tus cambios.</p>
+              <Show when={secretFindings().length > 0}><p class="hint">Hay posibles secretos en tus cambios: revísalos antes de commitear. El stash sí está disponible.</p></Show>
+              <Show when={aiOn()}>
+                <label class="opt" classList={{ off: d().busy || secretFindings().length > 0 }} onClick={() => !d().busy && !secretFindings().length && pullCommitAi()}>
+                  <b>Commitear con IA y traer</b>
+                  <small>{d().busy ? "Redactando el commit y trayendo cambios…" : "La IA redacta el mensaje (envía el diff al proveedor configurado) y se hace el pull."}</small>
+                </label>
+              </Show>
+              <label class="opt" classList={{ off: d().busy || secretFindings().length > 0 }} onClick={() => !d().busy && !secretFindings().length && setPullDlg({ step: "form" })}>
+                <b>Commitear</b>
+                <small>Escribes título y descripción, se commitea y se hace el pull.</small>
+              </label>
+              <label class="opt" classList={{ off: d().busy }} onClick={() => !d().busy && pullStash()}>
+                <b>Guardar en un stash y traer</b>
+                <small>Se apartan tus cambios, se hace el pull y se reaplican. No se pierde nada.</small>
+              </label>
+              <div class="foot"><button class="btn" disabled={d().busy} onClick={() => setPullDlg(undefined)}>Cancelar</button></div>
+            </Show>
+            <Show when={d().step === "form"}>
+              <h2>Commitear y traer cambios</h2>
+              <Show when={d().note}><p>{d().note}</p></Show>
+              <label class="lbl">Título<div class="fsearch"><input ref={focusOnMount} placeholder="Resumen (obligatorio)" value={pdSummary()} disabled={d().busy} onInput={(e) => setPdSummary(e.currentTarget.value)} /></div></label>
+              <label class="lbl">Descripción<textarea class="field desc" rows="4" placeholder="Opcional" value={pdBody()} disabled={d().busy} onInput={(e) => setPdBody(e.currentTarget.value)} /></label>
+              <div class="foot">
+                <button class="btn" disabled={d().busy} onClick={() => setPullDlg({ step: "choose" })}>Atrás</button>
+                <button class="btn primary" disabled={d().busy || !pdSummary().trim()} onClick={() => { setPullDlg({ step: "form", busy: true }); commitAllAndPull(pdSummary().trim(), pdBody()); }}>Commitear y traer</button>
+              </div>
+            </Show>
+            <Show when={d().step === "info"}>
+              <h2>Listo, con un detalle</h2>
+              <p>{d().note}</p>
+              <div class="foot"><button class="btn primary" onClick={() => setPullDlg(undefined)}>Entendido</button></div>
+            </Show>
+          </div>
+        </>)}
       </Show>
 
       <Show when={blocked()}>
@@ -1547,11 +1788,11 @@ export default function App() {
       </Show>
       <Show when={confirmDel()} keyed>
         {(c) => (<>
-          <div class="scrim dim" style={{ "z-index": 90 }} onClick={() => setConfirmDel(undefined)} />
-          <div class="dialog confirm" style={{ "z-index": 91 }} role="alertdialog" aria-label={c.title}>
+          <div class="scrim dim z90" onClick={() => setConfirmDel(undefined)} />
+          <div class="dialog confirm z91" role="alertdialog" aria-label={c.title}>
             <h2>{c.title}</h2>
             <p class="prewrap">{c.body}</p>
-            <div class="foot"><button class="btn" autofocus onClick={() => setConfirmDel(undefined)}>Cancelar</button><button class="btn danger" onClick={() => { setConfirmDel(undefined); c.run(); }}>{c.label}</button></div>
+            <div class="foot"><button class="btn" ref={focusOnMount} onClick={() => setConfirmDel(undefined)}>Cancelar</button><button class="btn danger" onClick={() => { setConfirmDel(undefined); c.run(); }}>{c.label}</button></div>
           </div>
         </>)}
       </Show>
@@ -1569,7 +1810,7 @@ export default function App() {
           <h2>Publicar repositorio en GitHub</h2>
           <Show when={ghUser()} fallback={ghUser() === null && <p>Inicia sesión en GitHub para publicar. <button class="btn" onClick={ghLogin} disabled={!!ghCode()}>Iniciar sesión</button></p>}>
             <p>Se crea en tu cuenta ({ghUser()!.login}), se enlaza como <b>origin</b> y se sube la rama actual.</p>
-            <label class="lbl">Nombre<div class="fsearch"><input autofocus value={pubName()} onInput={(e) => setPubName(e.currentTarget.value)} /></div></label>
+            <label class="lbl">Nombre<div class="fsearch"><input ref={focusOnMount} value={pubName()} onInput={(e) => setPubName(e.currentTarget.value)} /></div></label>
             <label class="lbl">Descripción<div class="fsearch"><input placeholder="Opcional" value={pubDesc()} onInput={(e) => setPubDesc(e.currentTarget.value)} /></div></label>
             <label class="chk"><input type="checkbox" checked={pubPrivate()} onChange={(e) => setPubPrivate(e.currentTarget.checked)} /> Repositorio privado</label>
           </Show>
@@ -1584,13 +1825,11 @@ export default function App() {
         <div class="scrim dim" onClick={() => !prBusy() && setPrNew(false)} />
         <div class="dialog">
           <h2>Nuevo Pull Request</h2>
-          <p class="mono">{branch()} → {npBase() || "…"}</p>
+          <p class="branch-flow"><Icon name="gitBranch" size={13} /><span>{branch()}</span><span>→</span><span>{npBase() || "…"}</span></p>
           <label class="lbl">Rama base
-            <select class="sel" value={npBase()} onChange={(e) => setNpBase(e.currentTarget.value)}>
-              <For each={[...new Set([defBranch() ?? "", ...npBaseOpts()].filter(Boolean))]}>{(b) => <option value={b} selected={b === npBase()}>{b}</option>}</For>
-            </select>
+            <Select block value={npBase()} onChange={setNpBase} options={[...new Set([defBranch() ?? "", ...npBaseOpts()].filter(Boolean))].map((b) => ({ value: b, label: b }))} />
           </label>
-          <label class="lbl">Título<div class="fsearch"><input autofocus value={npTitle()} onInput={(e) => setNpTitle(e.currentTarget.value)} /></div></label>
+          <label class="lbl">Título<div class="fsearch"><input ref={focusOnMount} value={npTitle()} onInput={(e) => setNpTitle(e.currentTarget.value)} /></div></label>
           <label class="lbl">Descripción<textarea class="ta" rows="5" placeholder="Qué cambia y por qué (opcional)" value={npBody()} onInput={(e) => setNpBody(e.currentTarget.value)} /></label>
           <label class="chk"><input type="checkbox" checked={npDraft()} onChange={(e) => setNpDraft(e.currentTarget.checked)} /> Crear como borrador</label>
           <Show when={!sync()?.upstream || sync()?.ahead}><p class="muted pad0">La rama se publicará en origin antes de crear el PR.</p></Show>
@@ -1612,10 +1851,7 @@ export default function App() {
                 <h2>Configuración de IA</h2>
                 <p>Redacta el mensaje de commit con el diff de los archivos marcados. Sirve cualquier API compatible con OpenAI.</p>
                 <label class="lbl">Proveedor
-                  <select class="sel" value={prov()?.name ?? ""} onChange={(e) => { const p = AI_PROVIDERS.find((x) => x.name === e.currentTarget.value); setAiDlg({ ...d(), base: p?.base ?? "", model: p?.model ?? d().model }); }}>
-                    <For each={AI_PROVIDERS}>{(p) => <option value={p.name}>{p.name}</option>}</For>
-                    <option value="">Personalizado</option>
-                  </select>
+                  <Select block value={prov()?.name ?? ""} onChange={(v) => { const p = AI_PROVIDERS.find((x) => x.name === v); setAiDlg({ ...d(), base: p?.base ?? "", model: p?.model ?? d().model }); }} options={[...AI_PROVIDERS.map((p) => ({ value: p.name, label: p.name })), { value: "", label: "Personalizado" }]} />
                 </label>
                 <label class="lbl">URL de la API<div class="fsearch"><input placeholder="https://…/v1" value={d().base} onInput={(e) => setAiDlg({ ...d(), base: e.currentTarget.value })} /></div></label>
                 <label class="lbl">Modelo<div class="fsearch"><input placeholder="Nombre del modelo" value={d().model} onInput={(e) => setAiDlg({ ...d(), model: e.currentTarget.value })} /></div></label>
@@ -1641,11 +1877,10 @@ export default function App() {
             <div class="dialog">
               <h2>Alias del repositorio</h2>
               <p class="mono ellip" title={e().path}>{e().path}</p>
-              <label class="lbl">Alias<div class="fsearch"><input autofocus placeholder={label(e().path)} value={e().alias} onInput={(ev) => setEditRepo({ ...e(), alias: ev.currentTarget.value })} /></div></label>
+              <label class="lbl">Alias<div class="fsearch"><input ref={focusOnMount} placeholder={label(e().path)} value={e().alias} onInput={(ev) => setEditRepo({ ...e(), alias: ev.currentTarget.value })} /></div></label>
               <label class="lbl">Grupo
-                <div class="fsearch"><input list="groups-dl" placeholder="Ej. Ascend (vacío = agrupar por dueño del remoto)" value={e().group} onInput={(ev) => setEditRepo({ ...e(), group: ev.currentTarget.value })} /></div>
+                <div class="fsearch"><Combo placeholder="Ej. Ascend (vacío = agrupar por dueño del remoto)" value={e().group} options={knownGroups()} onInput={(v) => setEditRepo({ ...e(), group: v })} /></div>
               </label>
-              <datalist id="groups-dl"><For each={knownGroups()}>{(g) => <option value={g} />}</For></datalist>
               <Show when={name(dirname(e().path)) && name(dirname(e().path)) !== e().group}>
                 <p><button class="btn sm" onClick={() => setEditRepo({ ...e(), group: name(dirname(e().path)) })}>Usar la carpeta «{name(dirname(e().path))}»</button></p>
               </Show>
@@ -1660,7 +1895,7 @@ export default function App() {
       <Show when={ctx()} keyed>
         {(c) => (
           <>
-            <div class="scrim" style={{ "z-index": 60 }} onClick={() => setCtx(undefined)} onContextMenu={(e) => { e.preventDefault(); setCtx(undefined); }} />
+            <div class="scrim z60" onClick={() => setCtx(undefined)} onContextMenu={(e) => { e.preventDefault(); setCtx(undefined); }} />
             <div class="ctxmenu" style={{ left: `${c.x}px`, top: `${c.y}px` }}>
               <button onClick={() => ctxDo(() => setInfoPath(c.path))}>Información…</button>
               <button onClick={() => ctxDo(() => { setNewGroup(""); setMoving(c.path); })}>Mover a un grupo…</button>
@@ -1678,7 +1913,7 @@ export default function App() {
       <Show when={fctx()} keyed>
         {(f) => (
           <>
-            <div class="scrim" style={{ "z-index": 60 }} onClick={() => setFctx(undefined)} onContextMenu={(e) => { e.preventDefault(); setFctx(undefined); }} />
+            <div class="scrim z60" onClick={() => setFctx(undefined)} onContextMenu={(e) => { e.preventDefault(); setFctx(undefined); }} />
             <div class="ctxmenu wide" style={{ left: `${f.x}px`, top: `${f.y}px` }}>
               <button class="danger" onClick={() => fctxDo(() => { setDiscardFiles([f.path]); setConfirmDiscard(true); })}>Descartar cambios…</button>
               <Show when={f.kind === "Added"}>
@@ -1735,7 +1970,7 @@ export default function App() {
         <div class="scrim dim" onClick={() => setCreating(false)} />
         <div class="dialog">
           <h2>Nueva rama</h2>
-          <div class="fsearch"><Icon name="gitBranch" /><input autofocus placeholder="Nombre de la rama" value={newBranch()} onInput={(e) => setNewBranch(e.currentTarget.value)} onKeyDown={(e) => e.key === "Enter" && newBranch().trim() && createBranch()} /></div>
+          <div class="fsearch"><Icon name="gitBranch" /><input ref={focusOnMount} placeholder="Nombre de la rama" value={newBranch()} onInput={(e) => setNewBranch(e.currentTarget.value)} onKeyDown={(e) => e.key === "Enter" && newBranch().trim() && createBranch()} /></div>
           <p>Se crea a partir de «{branch()}». Tus cambios locales se mantienen.</p>
           <Show when={sync()?.has_origin}>
             <label class="chk"><input type="checkbox" checked={publishNew()} onChange={(e) => setPublishNew(e.currentTarget.checked)} /> Publicar también en origin</label>
@@ -1753,10 +1988,7 @@ export default function App() {
           <p>Otra carpeta con su propia rama del mismo repositorio, para trabajar en paralelo sin cambiar de rama.</p>
           <div class="ftabs"><span classList={{ on: wtNew() }} onClick={() => setWtNew(true)}>Rama nueva</span><span classList={{ on: !wtNew() }} onClick={() => setWtNew(false)}>Rama existente</span></div>
           <Show when={wtNew()} fallback={
-            <select class="sel" value={wtBranch()} onChange={(e) => setWtBranch(e.currentTarget.value)}>
-              <option value="">Elige una rama…</option>
-              <For each={(wtBranches() ?? []).filter((b) => b.name !== branch())}>{(b) => <option value={b.name}>{b.name}</option>}</For>
-            </select>
+            <Select block value={wtBranch()} onChange={setWtBranch} options={[{ value: "", label: "Elige una rama…" }, ...(wtBranches() ?? []).filter((b) => b.name !== branch()).map((b) => ({ value: b.name, label: b.name }))]} />
           }>
             <div class="fsearch"><Icon name="gitBranch" /><input placeholder="Nombre de la rama nueva" value={wtBranch()} onInput={(e) => setWtBranch(e.currentTarget.value)} /></div>
           </Show>
@@ -1797,35 +2029,7 @@ export default function App() {
           </div>
         </>)}
       </Show>
-      <Show when={helpOpen()}>
-        <div class="scrim dim" onClick={() => setHelpOpen(false)} />
-        <div class="dialog help" role="dialog" aria-label="Ayuda">
-          <div class="helphead"><h2>Ayuda</h2><button class="x" title="Cerrar" onClick={() => setHelpOpen(false)}><Icon name="x" size={16} /></button></div>
-          <div class="helpcols">
-            <nav class="helpnav" aria-label="Temas">
-              <For each={[...new Set(TOPICS.map((t) => t.group))]}>
-                {(g) => (<>
-                  <small>{g}</small>
-                  <For each={TOPICS.filter((t) => t.group === g)}>
-                    {(t) => <button classList={{ on: helpSel() === t.id }} onClick={() => setHelpSel(t.id)}><Icon name={t.icon} size={15} /><span class="ellip">{t.title}</span></button>}
-                  </For>
-                </>)}
-              </For>
-            </nav>
-            <Show when={TOPICS.find((t) => t.id === helpSel())} keyed>
-              {(t) => (
-                <article class="helpdetail">
-                  <div class="hd"><span class="big"><Icon name={t.icon} size={26} /></span><div><small>{t.group}</small><h3>{t.title}</h3></div></div>
-                  <p class="what">{t.what}</p>
-                  <Show when={t.when}><h4>Cuándo usarlo</h4><p>{t.when}</p></Show>
-                  <Show when={t.how}><h4>Cómo hacerlo en Grove</h4><p>{t.how}</p></Show>
-                  <Show when={t.note}><div class="helpnote"><Icon name="warn" size={15} /><span>{t.note}</span></div></Show>
-                </article>
-              )}
-            </Show>
-          </div>
-        </div>
-      </Show>
+      <HelpDialog open={helpOpen()} onClose={() => setHelpOpen(false)} />
       <Show when={ghostDlg()}>
         <div class="scrim dim" onClick={() => setGhostDlg(false)} />
         <div class="dialog">
@@ -1861,7 +2065,7 @@ export default function App() {
       <Show when={palOpen()}>
         <div class="scrim dim" onClick={() => setPalOpen(false)} />
         <div class="palette" role="dialog" aria-label="Paleta de comandos">
-          <div class="fsearch"><Icon name="search" /><input autofocus placeholder="Buscar repositorio, rama o acción…" value={palQ()} onInput={(e) => setPalQ(e.currentTarget.value)} onKeyDown={palKey} /></div>
+          <div class="fsearch"><Icon name="search" /><input ref={(el) => { palInput = el; focusOnMount(el); }} placeholder="Buscar repositorio, rama o acción…" value={palQ()} onInput={(e) => setPalQ(e.currentTarget.value)} onKeyDown={palKey} /></div>
           <div class="pallist" ref={(el) => createEffect(() => { palIdx(); queueMicrotask(() => el.querySelector(".on")?.scrollIntoView({ block: "nearest" })); })}>
             <For each={palItems()} fallback={<p class="muted">Nada coincide con «{palQ()}»</p>}>
               {(it, i) => (<>
@@ -1880,9 +2084,9 @@ export default function App() {
         <div class="dialog compare" role="dialog" aria-label="Comparar ramas">
           <div class="helphead"><h2>Comparar ramas</h2><button class="x" title="Cerrar" onClick={() => setCmpOpen(false)}><Icon name="x" size={16} /></button></div>
           <div class="cmpsel">
-            <label>Base<select value={cmpBase()} onChange={(e) => setCmpBase(e.currentTarget.value)}><For each={cmpBranches() ?? []}>{(b) => <option value={b.name} selected={b.name === cmpBase()}>{b.name}</option>}</For></select></label>
+            <label>Base<Select block value={cmpBase()} onChange={setCmpBase} options={(cmpBranches() ?? []).map((b) => ({ value: b.name, label: b.name }))} /></label>
             <Icon name="gitMerge" size={16} />
-            <label>Comparar con<select value={cmpOther()} onChange={(e) => setCmpOther(e.currentTarget.value)}><option value="">Elige una rama…</option><For each={(cmpBranches() ?? []).filter((b) => b.name !== cmpBase())}>{(b) => <option value={b.name} selected={b.name === cmpOther()}>{b.name}</option>}</For></select></label>
+            <label>Comparar con<Select block value={cmpOther()} onChange={setCmpOther} options={[{ value: "", label: "Elige una rama…" }, ...(cmpBranches() ?? []).filter((b) => b.name !== cmpBase()).map((b) => ({ value: b.name, label: b.name }))]} /></label>
           </div>
           <Show when={cmp()} keyed fallback={<p class="muted cmpempty">{cmp.loading ? "Comparando…" : "Elige la rama con la que comparar. Verás qué cambia respecto a la base, como en un Pull Request."}</p>}>
             {(c) => (<>
@@ -1932,10 +2136,10 @@ export default function App() {
       </Show>
       <Show when={branchAt()} keyed>
         {(d) => (<>
-          <div class="scrim dim" style={{ "z-index": 70 }} onClick={() => !opBusy() && setBranchAt(undefined)} />
-          <div class="dialog" style={{ "z-index": 71 }}>
+          <div class="scrim dim z70" onClick={() => !opBusy() && setBranchAt(undefined)} />
+          <div class="dialog z71">
             <h2>Crear rama en {d.rev}</h2>
-            <label class="lbl">Nombre de la rama<div class="fsearch"><input autofocus placeholder="mi-rama" value={d.name} onInput={(e) => setBranchAt({ ...d, name: e.currentTarget.value })} onKeyDown={(e) => e.key === "Enter" && doBranchAt()} /></div></label>
+            <label class="lbl">Nombre de la rama<div class="fsearch"><input ref={focusOnMount} placeholder="mi-rama" value={d.name} onInput={(e) => setBranchAt({ ...d, name: e.currentTarget.value })} onKeyDown={(e) => e.key === "Enter" && doBranchAt()} /></div></label>
             <label class="opt-check"><input type="checkbox" checked={d.sw} onChange={(e) => setBranchAt({ ...d, sw: e.currentTarget.checked })} /> Cambiar a la rama nueva</label>
             <div class="foot"><button class="btn" disabled={opBusy()} onClick={() => setBranchAt(undefined)}>Cancelar</button><button class="btn primary" disabled={!d.name.trim() || opBusy()} onClick={doBranchAt}>{opBusy() ? "Creando…" : "Crear rama"}</button></div>
           </div>
@@ -1960,7 +2164,7 @@ export default function App() {
           <div class="scrim dim" onClick={() => !tagBusy() && setTagDlg(undefined)} />
           <div class="dialog">
             <h2>Crear tag en {d.id}</h2>
-            <label class="lbl">Nombre<div class="fsearch"><input autofocus placeholder="v1.0.0" value={d.name} onInput={(e) => setTagDlg({ ...d, name: e.currentTarget.value })} onKeyDown={(e) => e.key === "Enter" && createTag()} /></div></label>
+            <label class="lbl">Nombre<div class="fsearch"><input ref={focusOnMount} placeholder="v1.0.0" value={d.name} onInput={(e) => setTagDlg({ ...d, name: e.currentTarget.value })} onKeyDown={(e) => e.key === "Enter" && createTag()} /></div></label>
             <label class="lbl">Mensaje (opcional: crea un tag anotado)<div class="fsearch"><input value={d.msg} onInput={(e) => setTagDlg({ ...d, msg: e.currentTarget.value })} onKeyDown={(e) => e.key === "Enter" && createTag()} /></div></label>
             <label class="opt-check"><input type="checkbox" checked={d.push} onChange={(e) => setTagDlg({ ...d, push: e.currentTarget.checked })} /> Subir a origin</label>
             <div class="foot"><button class="btn" disabled={tagBusy()} onClick={() => setTagDlg(undefined)}>Cancelar</button><button class="btn primary" disabled={!d.name.trim() || tagBusy()} onClick={createTag}>{tagBusy() ? "Creando…" : "Crear tag"}</button></div>
@@ -1969,7 +2173,7 @@ export default function App() {
       </Show>
       <Show when={cctx()} keyed>
         {(c) => (<>
-          <div class="scrim" style={{ "z-index": 60 }} onClick={() => setCctx(undefined)} onContextMenu={(e) => { e.preventDefault(); setCctx(undefined); }} />
+          <div class="scrim z60" onClick={() => setCctx(undefined)} onContextMenu={(e) => { e.preventDefault(); setCctx(undefined); }} />
           <div class="ctxmenu wide" style={{ left: `${c.x}px`, top: `${c.y}px` }}>
             <Show when={fRev()} fallback={<>
               <button disabled title="Ese commit ya está en la rama actual. Elige otra rama arriba, en «Historial de…»"><Icon name="cherry" size={14} /> Cherry-pick (elige otra rama arriba)</button>
@@ -2082,15 +2286,42 @@ export default function App() {
               </button>
               <button classList={{ on: tab() === "history" }} onClick={() => setTab("history")}>Historial</button>
               <button classList={{ on: tab() === "prs" }} onClick={() => setTab("prs")}>Pull Requests <Show when={tab() === "prs" && prs()?.length}><span class="count">{prs()!.length}</span></Show></button>
+              <button classList={{ on: tab() === "dev" }} onClick={() => setTab("dev")}>
+                Entorno
+                <Show when={activeDevRuns().length > 0}>
+                  <span class="tab-dot" title={`${activeDevRuns().length} ${activeDevRuns().length === 1 ? "tarea en ejecución" : "tareas en ejecución"}`} />
+                </Show>
+              </button>
             </nav>
+
+            <Show when={tab() === "dev"}>
+              <DevSidebar
+                worktree={cur()!}
+                report={devReport()}
+                loading={devReport.loading}
+                error={devError() || (devReport.error ? String(devReport.error) : "")}
+                trusted={devTrusted()}
+                runs={activeDevRuns()}
+                ports={devPorts() ?? []}
+                portsLoading={devPorts.loading}
+                envBusy={devEnvBusy()}
+                onRefresh={() => { refDevReport(); refDevTrusted(); refDevPorts(); }}
+                onScanPorts={() => refDevPorts()}
+                onInitEnv={initDevEnv}
+                onOpenUrl={(u) => openUrl(u).catch(() => {})}
+                onStopTask={stopDevTask}
+              />
+            </Show>
 
             <Show when={tab() === "prs"}>
               <Show when={ghUser()} fallback={ghUser() === null && <div class="empty-side"><p>Inicia sesión en GitHub para ver y crear Pull Requests.</p><button class="btn primary" onClick={ghLogin} disabled={!!ghCode()}>Iniciar sesión</button></div>}>
                 <div class="hfilter">
-                  <select value={prState()} onChange={(e) => setPrState(e.currentTarget.value as "open" | "closed" | "all")} title="Estado">
-                    <option value="open">Abiertos</option><option value="closed">Cerrados</option><option value="all">Todos</option>
-                  </select>
-                  <button class="btn primary sm" disabled={!branch() || !sync()?.has_origin} title={sync()?.has_origin ? "Crea un PR con la rama actual" : "El repositorio no tiene origin"} onClick={openNewPr}>Nuevo PR</button>
+                  <div class="pr-filters" role="group" aria-label="Filtrar Pull Requests">
+                    <button classList={{ on: prState() === "open" }} onClick={() => setPrState("open")}>Abiertos</button>
+                    <button classList={{ on: prState() === "closed" }} onClick={() => setPrState("closed")}>Cerrados</button>
+                    <button classList={{ on: prState() === "all" }} onClick={() => setPrState("all")}>Todos</button>
+                  </div>
+                  <button class="btn primary sm" disabled={!branch() || !sync()?.has_origin} title={sync()?.has_origin ? "Crea un PR con la rama actual" : "El repositorio no tiene origin"} onClick={openNewPr}>+ Nuevo PR</button>
                 </div>
                 <div class="list">
                   <Show when={prs.error}><p class="err">{String(prs.error)}</p></Show>
@@ -2136,7 +2367,7 @@ export default function App() {
                         </>
                       }>
                         <div class="sedit" onClick={(e) => e.stopPropagation()}>
-                          <input autofocus value={stashEdit()!.msg} onInput={(e) => setStashEdit({ index: st.index, msg: e.currentTarget.value })}
+                          <input ref={focusOnMount} value={stashEdit()!.msg} onInput={(e) => setStashEdit({ index: st.index, msg: e.currentTarget.value })}
                             onKeyDown={(e) => { if (e.key === "Enter") stashRename(); if (e.key === "Escape") { e.stopPropagation(); setStashEdit(undefined); } }} />
                           <button class="btn sm primary" onClick={stashRename}>Guardar</button>
                           <button class="btn sm" onClick={() => setStashEdit(undefined)}>Cancelar</button>
@@ -2164,26 +2395,53 @@ export default function App() {
                     <div class="li file" classList={{ sel: file() === c.path }} onClick={() => setFile(c.path)}
                       onContextMenu={(e) => { e.preventDefault(); setFctx({ x: Math.min(e.clientX, window.innerWidth - 270), y: Math.min(e.clientY, window.innerHeight - 280), path: c.path, kind: c.kind }); }}>
                       <input type="checkbox" checked={!off().has(c.path)} ref={(el) => createEffect(() => (el.indeterminate = partial().has(c.path)))} onClick={(e) => e.stopPropagation()} onChange={() => toggle(c.path)} />
-                      <span class="path" title={c.path}><span class="dir">{split(c.path)[0]}</span>{split(c.path)[1]}</span>
-                      <span class={`st st-${c.kind}`}><Icon name={statusIcon[c.kind] ?? "diffModified"} /></span>
+                      <KindBadge kind={c.kind} />
+                      <FilePathLabel path={c.path} />
+                      <StatPills add={(c as { additions?: number }).additions} del={(c as { deletions?: number }).deletions} />
                     </div>
                   )}
                 </For>
               </div>
+              <SecretGuardBanner
+                findings={secretFindings()}
+                confirmPending={secretConfirm()}
+                onUncheckSensitive={uncheckSensitive}
+                onCancelConfirm={() => setSecretConfirm(false)}
+                onConfirmCommit={() => { setSecretConfirm(true); doCommit(); }}
+              />
               <div class="commitbox">
+                <div class="commit-head">
+                  <span>Mensaje de Commit</span>
+                  <span class="branch-pill" title={branch() ?? ""}><Icon name="gitBranch" size={12} />{branch() ?? "…"}</span>
+                </div>
                 <div class="cmsg">
                   <Avatar name={ident()?.[0] || ident()?.[1] || "?"} email={ident()?.[1]} src={ghUser()?.avatar_url} />
-                  <input class="field" placeholder={autoSummary() || "Resumen (obligatorio)"} value={summary()} onInput={(e) => { setSummary(e.currentTarget.value); setJustCommitted(undefined); }} />
-                  <button class="ibtn ai" classList={{ busy: aiBusy() }} disabled={aiBusy() || (aiOn() && (!included().length || amend()))} onClick={() => (aiOn() ? aiMessage() : openAiDlg())}
-                    title={aiOn() ? "Redactar título y descripción con IA (envía el diff al proveedor configurado)" : "IA sin configurar: clic para elegir proveedor y clave"}>
-                    <Icon name="sparkles" size={16} />
-                  </button>
-                  <button class="ibtn" onClick={openAiDlg} title="Configuración de IA"><Icon name="settings" size={16} /></button>
+                  <input class="field" classList={{ writing: aiBusy() }} placeholder={aiBusy() ? "La IA está escribiendo…" : autoSummary() || "Resumen (obligatorio)"} value={summary()} onInput={(e) => { setSummary(e.currentTarget.value); setJustCommitted(undefined); }} />
                 </div>
-                <textarea class="field" placeholder="Descripción" rows="4" value={body()} onInput={(e) => setBody(e.currentTarget.value)} />
-                <button class="btn primary full" disabled={!finalSummary() || (!included().length && !amend()) || committing()} onClick={doCommit}>
-                  {committing() ? "Haciendo commit…" : amend() ? <>Actualizar último commit en <b>{branch() ?? "…"}</b></> : <>Hacer commit a <b>{branch() ?? "…"}</b></>}
-                </button>
+                <textarea
+                  class="field desc"
+                  classList={{ writing: aiBusy() }}
+                  rows="5"
+                  placeholder={aiBusy() ? "" : "Descripción extendida del commit (opcional): contexto, decisiones o issues (#142)..."}
+                  value={body()}
+                  onInput={(e) => setBody(e.currentTarget.value)}
+                />
+                <div class="commit-actions">
+                  <button
+                    class="btn ai-pill"
+                    classList={{ busy: aiBusy() }}
+                    disabled={aiBusy() || (aiOn() && (!included().length || amend()))}
+                    onClick={() => (aiOn() ? aiMessage() : openAiDlg())}
+                    title={aiOn() ? "Redactar título y descripción con IA (envía el diff al proveedor configurado)" : "IA sin configurar: clic para elegir proveedor y clave"}
+                  >
+                    <Icon name="sparkles" size={14} />
+                    <span>{aiBusy() ? "Redactando…" : "Sugerir con IA"}</span>
+                  </button>
+                  <button class="ibtn ai-cfg" onClick={openAiDlg} title="Configuración de IA"><Icon name="settings" size={15} /></button>
+                  <button class="btn primary grow commitbtn" title={`${amend() ? "Actualizar último commit" : "Hacer commit"} en ${branch() ?? "…"} (${isMac ? "⌘⏎" : "Ctrl+⏎"})`} disabled={!finalSummary() || (!included().length && !amend()) || committing()} onClick={doCommit}>
+                    {committing() ? "Haciendo commit…" : amend() ? "Actualizar último" : "Hacer commit"}
+                  </button>
+                </div>
               </div>
               {/* Como GitHub Desktop: la tarjeta aparece solo tras commitear (o mientras se enmienda). */}
               <Show when={amend()}>
@@ -2205,21 +2463,15 @@ export default function App() {
               <div class="hfilter">
                 <div class="hrev">
                   <Icon name="gitBranch" size={14} />
-                  <select value={fRev()} onChange={(e) => setFRev(e.currentTarget.value)} title="Ver el historial de otra rama (para hacer cherry-pick de sus commits)">
-                    <option value="">Historial de «{branch()}» (actual)</option>
-                    <For each={(histBranches() ?? []).filter((b) => b.name !== branch())}>{(b) => <option value={b.name}>{b.name}</option>}</For>
-                  </select>
+                  <Select value={fRev()} onChange={setFRev} title="Ver el historial de otra rama (para hacer cherry-pick de sus commits)" options={[{ value: "", label: `Historial de «${branch()}» (actual)` }, ...(histBranches() ?? []).filter((b) => b.name !== branch()).map((b) => ({ value: b.name, label: b.name }))]} />
                   <button class="btn sm" title="Ver todos los sitios donde ha estado HEAD y recuperar commits perdidos" onClick={() => setReflogOpen(true)}>Recuperar…</button>
                   <Show when={fRev()}><label class="opt-check inline" title={`Oculta lo que «${branch()}» ya contiene`}><input type="checkbox" checked={fOnlyNew()} onChange={(e) => setFOnlyNew(e.currentTarget.checked)} /> Solo lo que falta en «{branch()}»</label></Show>
                 </div>
                 <div class="fsearch hsearch"><Icon name="search" /><input placeholder="Buscar en los mensajes" value={fSearch()} onInput={(e) => onSearch(e.currentTarget.value)} /></div>
                 <Show when={fFile()}><span class="chip" title={fFile()}><Icon name="history" size={12} /><span class="ellip">{fFile().split("/").pop()}</span><button class="x" title="Quitar el filtro de archivo" onClick={() => setFFile("")}><Icon name="x" size={12} /></button></span></Show>
-                <select value={fAuthor()} onChange={(e) => setFAuthor(e.currentTarget.value)} title="Filtrar por colaborador">
-                  <option value="">Todos los colaboradores</option>
-                  <For each={authors() ?? []}>{(a) => <option value={a.email}>{a.name} ({a.commits})</option>}</For>
-                </select>
-                <input type="date" value={fSince()} max={fUntil() || undefined} onChange={(e) => setFSince(e.currentTarget.value)} title="Desde" />
-                <input type="date" value={fUntil()} min={fSince() || undefined} onChange={(e) => setFUntil(e.currentTarget.value)} title="Hasta" />
+                <Select value={fAuthor()} onChange={setFAuthor} title="Filtrar por colaborador" options={[{ value: "", label: "Todos los colaboradores" }, ...(authors() ?? []).map((a) => ({ value: a.email, label: `${a.name} (${a.commits})` }))]} />
+                <DatePicker value={fSince()} max={fUntil() || undefined} placeholder="Desde" onChange={setFSince} />
+                <DatePicker value={fUntil()} min={fSince() || undefined} placeholder="Hasta" onChange={setFUntil} />
                 <Show when={filtered()}><button class="x" title="Quitar filtros" onClick={clearFilters}><Icon name="x" size={14} /></button></Show>
               </div>
               <Show when={fRev()}><div class="histhint"><Icon name="cherry" size={14} /><span>Viendo «{fRev()}». Clic derecho en un commit y <b>Cherry-pick</b> para copiarlo a «{branch()}».</span></div></Show>
@@ -2231,7 +2483,11 @@ export default function App() {
                       onContextMenu={(e) => { e.preventDefault(); setCctx({ x: Math.min(e.clientX, window.innerWidth - 270), y: Math.min(e.clientY, window.innerHeight - 290), id: c.id, summary: c.summary }); }}>
                       <b class="ellip">{c.summary}</b>
                       <Show when={tagsOf(c.id).length}><span class="tags"><For each={tagsOf(c.id)}>{(t) => <span class="tagb" title={`Tag ${t.name}`}><Icon name="tag" size={11} />{t.name}</span>}</For></span></Show>
-                      <span class="meta"><Avatar name={c.author} email={c.email} size={16} /><small class="ellip">{c.author} · {when(c.time)}</small></span>
+                      <span class="meta">
+                        <Avatar name={c.author} email={c.email} size={16} />
+                        <small class="ellip grow">{c.author} · {when(c.time)}</small>
+                        <span class="sha-pill">{c.id.slice(0, 7)}</span>
+                      </span>
                     </div>
                   )}
                 </For>
@@ -2241,55 +2497,95 @@ export default function App() {
           <div class="resizer" onMouseDown={startResize} title="Arrastra para cambiar el ancho" />
 
           <main class="main">
+            {/* ---- Entorno: scripts, trust y consola ---- */}
+            <Show when={tab() === "dev"}>
+              <DevPanel
+                worktree={cur()!}
+                report={devReport()}
+                loading={devReport.loading}
+                trusted={devTrusted()}
+                trustBusy={devTrustBusy()}
+                runs={activeDevRuns()}
+                ports={devPorts() ?? []}
+                portsLoading={devPorts.loading}
+                logs={activeDevLogs()}
+                startingTaskId={devStartingTaskId()}
+                onTrustRepo={trustActiveRepo}
+                onScanPorts={() => refDevPorts()}
+                onStartTask={startDevTask}
+                onStopTask={stopDevTask}
+                onStopAllWorktree={stopAllDevWorktree}
+                onClearLogs={clearDevLogs}
+                onOpenUrl={(u) => openUrl(u).catch(() => {})}
+              />
+            </Show>
+
             {/* ---- Historial: detalle del commit ---- */}
             <Show when={tab() === "history"}>
               <Show when={detail()} keyed fallback={<p class="muted">Selecciona un commit para ver sus cambios</p>}>
-                {(d) => (
-                  <>
-                    <div class="chdr">
-                      <div class="grow">
-                        <h2 class="ellip" title={d.summary}>{d.summary}</h2>
-                        <div class="cmeta">
-                          <Avatar name={d.author} email={d.email} size={16} /><span>{d.author}</span>
-                          <Icon name="gitCommit" /><span class="mono">{d.id.slice(0, 7)}</span>
-                          <button class="x" title="Copiar el hash completo" onClick={() => navigator.clipboard?.writeText(d.id)}><Icon name="copy" size={14} /></button>
-                          <small>{when(d.time)}</small>
-                        </div>
-                        <Show when={d.body}>
-                          <pre class="cbody" classList={{ clamp: !bodyOpen() && (d.body.length > 400 || d.body.split("\n").length > 6) }}>{d.body}</pre>
-                          <Show when={d.body.length > 400 || d.body.split("\n").length > 6}>
-                            <button class="link" onClick={() => setBodyOpen(!bodyOpen())}>{bodyOpen() ? "Mostrar menos" : "Mostrar más"}</button>
+                {(d) => {
+                  const selFileStats = () => resolveDiffStats(d.files.find((x) => x.path === selFile()), cdiff());
+                  const shortId = () => d.id.slice(0, 7);
+                  return (
+                    <>
+                      <div class="chdr">
+                        <div class="grow">
+                          <h2 class="ellip" title={d.summary}>{d.summary}</h2>
+                          <div class="cmeta">
+                            <Avatar name={d.author} email={d.email} size={16} /><span>{d.author}</span>
+                            <span class="sha-pill"><Icon name="gitCommit" size={12} />{shortId()}</span>
+                            <button class="x" title="Copiar el hash completo" onClick={() => navigator.clipboard?.writeText(d.id)}><Icon name="copy" size={14} /></button>
+                            <small>{when(d.time)}</small>
+                          </div>
+                          <Show when={d.body}>
+                            <pre class="cbody" classList={{ clamp: !bodyOpen() && (d.body.length > 400 || d.body.split("\n").length > 6) }}>{d.body}</pre>
+                            <Show when={d.body.length > 400 || d.body.split("\n").length > 6}>
+                              <button class="link" onClick={() => setBodyOpen(!bodyOpen())}>{bodyOpen() ? "Mostrar menos" : "Mostrar más"}</button>
+                            </Show>
                           </Show>
-                        </Show>
+                          <div class="chdr-actions">
+                            <Show when={fRev()} fallback={<button class="btn sm" onClick={() => askOp("revert", shortId())}><Icon name="undo" size={13} /> Revertir</button>}>
+                              <button class="btn sm" onClick={() => askOp("pick", shortId())}><Icon name="cherry" size={13} /> Cherry-pick</button>
+                            </Show>
+                            <button class="btn sm" onClick={() => setBranchAt({ rev: shortId(), name: "", sw: true })}><Icon name="gitBranch" size={13} /> Crear rama…</button>
+                            <button class="btn sm" onClick={() => setTagDlg({ id: shortId(), name: "", msg: "", push: true })}><Icon name="tag" size={13} /> Tag…</button>
+                          </div>
+                        </div>
+                        <span class="stats">
+                          <span class="stat-pill add">+{d.additions}</span>
+                          <span class="stat-pill del">−{d.deletions}</span>
+                        </span>
                       </div>
-                      <span class="stats"><span class="plus">+{d.additions}</span> <span class="minus">−{d.deletions}</span></span>
-                    </div>
-                    <div class="split">
-                      <div class="cfiles">
-                        <div class="chead center"><span>{d.files.length} {d.files.length === 1 ? "archivo modificado" : "archivos modificados"}</span></div>
-                        <div class="list">
-                          <For each={d.files}>
-                            {(f) => (
-                              <div class="li file" classList={{ sel: selFile() === f.path }} onClick={() => setSelFile(f.path)}>
-                                <span class="path" title={f.path}><span class="dir">{split(f.path)[0]}</span>{split(f.path)[1]}</span>
-                                <span class={`st st-${f.kind}`}><Icon name={statusIcon[f.kind] ?? "diffModified"} /></span>
-                              </div>
-                            )}
-                          </For>
+                      <div class="split">
+                        <div class="cfiles">
+                          <div class="chead center"><span>{d.files.length} {d.files.length === 1 ? "archivo modificado" : "archivos modificados"}</span></div>
+                          <div class="list">
+                            <For each={d.files}>
+                              {(f) => (
+                                <div class="li file" classList={{ sel: selFile() === f.path }} onClick={() => setSelFile(f.path)}>
+                                  <KindBadge kind={f.kind} />
+                                  <FilePathLabel path={f.path} />
+                                  <StatPills add={(f as { additions?: number }).additions} del={(f as { deletions?: number }).deletions} />
+                                </div>
+                              )}
+                            </For>
+                          </div>
+                        </div>
+                        <div class="cdiff">
+                          <Show when={selFile()}>
+                            <DiffHead path={selFile()!} add={selFileStats().add} del={selFileStats().del} />
+                          </Show>
+                          <Show when={cdiff.error}><p class="err">{String(cdiff.error)}</p></Show>
+                          <Show when={cdiff() !== undefined && !cdiff.loading}>
+                            <Show when={!isBinary(cdiff()!)} fallback={<p class="muted">Archivo binario: no hay diff de texto.</p>}>
+                              <DiffView text={cdiff()!} />
+                            </Show>
+                          </Show>
                         </div>
                       </div>
-                      <div class="cdiff">
-                        <Show when={selFile()}><div class="dhead"><span class="path"><span class="dir">{split(selFile()!)[0]}</span><b>{split(selFile()!)[1]}</b></span></div></Show>
-                        <Show when={cdiff.error}><p class="err">{String(cdiff.error)}</p></Show>
-                        <Show when={cdiff() !== undefined && !cdiff.loading}>
-                          <Show when={!isBinary(cdiff()!)} fallback={<p class="muted">Archivo binario: no hay diff de texto.</p>}>
-                            <DiffView text={cdiff()!} />
-                          </Show>
-                        </Show>
-                      </div>
-                    </div>
-                  </>
-                )}
+                    </>
+                  );
+                }}
               </Show>
             </Show>
 
@@ -2304,7 +2600,7 @@ export default function App() {
                         <div class="cmeta">
                           <span class={`pill ${d.pr.draft && d.pr.state === "open" ? "draft" : d.pr.state}`}>{prBadge(d.pr.state, d.pr.draft)}</span>
                           <Avatar name={d.pr.author} src={d.pr.avatar_url} size={16} /><span>{d.pr.author}</span>
-                          <Icon name="gitBranch" size={14} /><span class="mono">{d.pr.head} → {d.pr.base}</span>
+                          <span class="branch-flow"><Icon name="gitBranch" size={13} /><span>{d.pr.head}</span><span>→</span><span>{d.pr.base}</span></span>
                           <small>{d.commits} {d.commits === 1 ? "commit" : "commits"} · {isoAgo(d.pr.updated_at)}</small>
                         </div>
                         <Show when={d.pr.state === "open"}>
@@ -2323,9 +2619,7 @@ export default function App() {
                         <button class="btn primary" disabled={prBusy()} title="Descarga el PR (también de forks) y cambia a la rama pr-N" onClick={() => prCheckout(d.pr.number)}>Hacer checkout</button>
                         <Show when={d.pr.state === "open"}>
                           <span class="mrow">
-                            <select value={mergeMethod()} onChange={(e) => setMergeMethod(e.currentTarget.value as "merge" | "squash" | "rebase")}>
-                              <option value="merge">Merge commit</option><option value="squash">Squash</option><option value="rebase">Rebase</option>
-                            </select>
+                            <Select value={mergeMethod()} onChange={(v) => setMergeMethod(v as "merge" | "squash" | "rebase")} options={[{ value: "merge", label: "Merge commit" }, { value: "squash", label: "Squash" }, { value: "rebase", label: "Rebase" }]} />
                             <Show when={mergeAsk()} fallback={<button class="btn" disabled={prBusy() || d.mergeable === false} onClick={() => { setCloseAsk(false); setMergeAsk(true); }}>Fusionar</button>}>
                               <button class="btn primary" disabled={prBusy()} onClick={() => prMerge(d.pr.number)}>Sí, fusionar</button>
                             </Show>
@@ -2343,6 +2637,21 @@ export default function App() {
                       <div class="checks">
                         <b class={checks()!.some((c) => c.state === "failure") ? "bad" : checks()!.some((c) => c.state === "pending") ? "wait" : "ok"}>{checksSummary()}</b>
                         <For each={checks()}>{(c) => <button class={`chk-pill ${c.state}`} title={c.name} onClick={() => c.url && openUrl(c.url)}>{c.name}</button>}</For>
+                        <Show when={checks()!.some((c) => c.state === "failure")}>
+                          <button
+                            type="button"
+                            class="btn sm rerun-btn"
+                            disabled={rerunning()}
+                            onClick={() => rerunFailedChecks(d.head_sha)}
+                            title="Volver a ejecutar los workflows fallidos de GitHub Actions"
+                          >
+                            <span classList={{ spin: rerunning() }}><Icon name="sync" size={12} /></span>
+                            <span>{rerunning() ? "Relanzando…" : "Re-ejecutar fallidos"}</span>
+                          </button>
+                        </Show>
+                        <Show when={rerunMsg()}>
+                          <span class="rerun-note">{rerunMsg()}</span>
+                        </Show>
                       </div>
                     </Show>
                     <div class="subtabs">
@@ -2370,20 +2679,23 @@ export default function App() {
                     <Show when={prView() === "files"}>
                     <div class="split">
                       <div class="cfiles">
-                        <div class="chead center"><span>{d.files.length} {d.files.length === 1 ? "archivo" : "archivos"} · <span class="plus">+{d.files.reduce((a, f) => a + f.additions, 0)}</span> <span class="minus">−{d.files.reduce((a, f) => a + f.deletions, 0)}</span></span></div>
+                        <div class="chead center"><span>{d.files.length} {d.files.length === 1 ? "archivo" : "archivos"}</span> <StatPills add={d.files.reduce((a, f) => a + f.additions, 0)} del={d.files.reduce((a, f) => a + f.deletions, 0)} showZero={true} /></div>
                         <div class="list">
                           <For each={d.files}>
                             {(f) => (
                               <div class="li file" classList={{ sel: prFile() === f.path }} onClick={() => setPrFile(f.path)}>
-                                <span class="path" title={f.path}><span class="dir">{split(f.path)[0]}</span>{split(f.path)[1]}</span>
-                                <span class={`st st-${prStatusKind(f.status)}`}><Icon name={statusIcon[prStatusKind(f.status)] ?? "diffModified"} /></span>
+                                <KindBadge kind={prStatusKind(f.status)} />
+                                <FilePathLabel path={f.path} />
+                                <StatPills add={f.additions} del={f.deletions} />
                               </div>
                             )}
                           </For>
                         </div>
                       </div>
                       <div class="cdiff">
-                        <Show when={prFile()}><div class="dhead"><span class="path"><span class="dir">{split(prFile()!)[0]}</span><b>{split(prFile()!)[1]}</b></span></div></Show>
+                        <Show when={prFile()}>
+                          {(pf) => <DiffHead path={pf()} add={d.files.find((x) => x.path === pf())?.additions} del={d.files.find((x) => x.path === pf())?.deletions} />}
+                        </Show>
                         <Show when={prPatch() !== null} fallback={<Show when={prFile()}><p class="muted">Sin diff de texto (binario o demasiado grande). Ábrelo en GitHub.</p></Show>}>
                           <DiffView text={prPatch()!} />
                         </Show>
@@ -2418,15 +2730,21 @@ export default function App() {
                           <For each={stFiles() ?? []}>
                             {(f) => (
                               <div class="li file" classList={{ sel: stashFile() === f.path }} onClick={() => setStashFile(f.path)}>
-                                <span class="path" title={f.path}><span class="dir">{split(f.path)[0]}</span>{split(f.path)[1]}</span>
-                                <span class={`st st-${f.kind}`}><Icon name={statusIcon[f.kind] ?? "diffModified"} /></span>
+                                <KindBadge kind={f.kind} />
+                                <FilePathLabel path={f.path} />
+                                <StatPills add={(f as { additions?: number }).additions} del={(f as { deletions?: number }).deletions} />
                               </div>
                             )}
                           </For>
                         </div>
                       </div>
                       <div class="cdiff">
-                        <Show when={stashFile()}><div class="dhead"><span class="path"><span class="dir">{split(stashFile()!)[0]}</span><b>{split(stashFile()!)[1]}</b></span></div></Show>
+                        <Show when={stashFile()}>
+                          {(sf) => {
+                            const stStats = () => resolveDiffStats(stFiles()?.find((x) => x.path === sf()), stDiff());
+                            return <DiffHead path={sf()} add={stStats().add} del={stStats().del} />;
+                          }}
+                        </Show>
                         <Show when={stDiff.error}><p class="err">{String(stDiff.error)}</p></Show>
                         <Show when={stDiff() !== undefined && !stDiff.loading}>
                           <Show when={!isBinary(stDiff()!)} fallback={<p class="muted">Archivo binario: no hay diff de texto.</p>}>
@@ -2487,14 +2805,13 @@ export default function App() {
                   </div>
                 }
               >
-                <div class="dhead">
-                  <span class="path grow"><span class="dir">{split(file()!)[0]}</span><b>{split(file()!)[1]}</b></span>
+                <DiffHead path={file()!} add={activeDiffStats().add} del={activeDiffStats().del}>
                   <Show when={!isBinary(diff() ?? "")}>
                     <button class="btn sm" onClick={() => setSideBySide(!sideBySide())} title={sideBySide() ? "Las líneas solo se eligen en la vista unificada" : ""}>
                       {sideBySide() ? "Vista unificada" : "Lado a lado"}
                     </button>
                   </Show>
-                </div>
+                </DiffHead>
                 <Show when={diff.error}><p class="err">{String(diff.error)}</p></Show>
                 <Show when={diff.loading}><p class="muted">Cargando diff…</p></Show>
                 <Show when={!diff.loading && diff() !== undefined}>

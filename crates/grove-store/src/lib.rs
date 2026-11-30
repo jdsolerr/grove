@@ -18,6 +18,22 @@ impl Store {
         )?;
         // Migración: la columna de grupo es posterior a la tabla original (falla si ya existe: es lo esperado).
         let _ = db.execute("ALTER TABLE repos ADD COLUMN grp TEXT", []);
+        // Migración idempotente de Workspace Trust por repositorio.
+        let has_trusted = {
+            let mut q = db.prepare("PRAGMA table_info(repos)")?;
+            let mut rows = q.query([])?;
+            let mut found = false;
+            while let Some(r) = rows.next()? {
+                if r.get::<_, String>(1)? == "trusted" {
+                    found = true;
+                    break;
+                }
+            }
+            found
+        };
+        if !has_trusted {
+            db.execute("ALTER TABLE repos ADD COLUMN trusted INTEGER NOT NULL DEFAULT 0", [])?;
+        }
         Ok(Self(db))
     }
 
@@ -85,8 +101,43 @@ impl Store {
         Ok(())
     }
 
+    /// Preferencia de tema visual (`"system"`, `"light"` o `"dark"`; `"system"` por defecto).
+    pub fn theme(&self) -> Result<String> {
+        Ok(match self.get("theme")?.as_str() {
+            "light" => "light",
+            "dark" => "dark",
+            _ => "system",
+        }
+        .to_string())
+    }
+
+    pub fn set_theme(&self, theme: &str) -> Result<()> {
+        if !matches!(theme, "system" | "light" | "dark") {
+            anyhow::bail!("tema no válido: {theme}");
+        }
+        self.set("theme", theme)
+    }
+
     pub fn remove_repo(&self, path: &str) -> Result<()> {
         self.0.execute("DELETE FROM repos WHERE path = ?1", [path])?;
+        Ok(())
+    }
+
+    pub fn is_repo_trusted(&self, path: &str) -> Result<bool> {
+        let mut q = self.0.prepare("SELECT trusted FROM repos WHERE path = ?1")?;
+        match q.query_row([path], |r| r.get::<_, i64>(0)) {
+            Ok(v) => Ok(v != 0),
+            Err(rusqlite::Error::QueryReturnedNoRows) => Ok(false),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    pub fn set_repo_trusted(&self, path: &str, trusted: bool) -> Result<()> {
+        let val: i64 = if trusted { 1 } else { 0 };
+        self.0.execute(
+            "UPDATE repos SET trusted = ?2 WHERE path = ?1",
+            rusqlite::params![path, val],
+        )?;
         Ok(())
     }
 }
@@ -136,6 +187,51 @@ mod tests {
         st.set("ai_model", "a").unwrap();
         st.set("ai_model", "b").unwrap();
         assert_eq!(st.get("ai_model").unwrap(), "b");
+        let _ = std::fs::remove_file(&d);
+    }
+
+    #[test]
+    fn tema_preferencia() {
+        let d = std::env::temp_dir().join(format!("grove-theme-{}.db", std::process::id()));
+        let _ = std::fs::remove_file(&d);
+        let st = Store::open(&d).unwrap();
+        assert_eq!(st.theme().unwrap(), "system");
+        for mode in ["light", "dark", "system"] {
+            st.set_theme(mode).unwrap();
+            assert_eq!(st.theme().unwrap(), mode);
+        }
+        assert!(st.set_theme("blue").is_err());
+        assert!(st.set_theme("").is_err());
+        assert_eq!(st.theme().unwrap(), "system");
+        let _ = std::fs::remove_file(&d);
+    }
+
+    #[test]
+    fn workspace_trust_y_migracion_idempotente() {
+        let d = std::env::temp_dir().join(format!("grove-trust-{}.db", std::process::id()));
+        let _ = std::fs::remove_file(&d);
+        // Simula base antigua sin columnas `grp` ni `trusted`.
+        {
+            let raw = Connection::open(&d).unwrap();
+            raw.execute_batch(
+                "CREATE TABLE repos (id INTEGER PRIMARY KEY, path TEXT NOT NULL UNIQUE, alias TEXT, last_opened INTEGER);
+                 INSERT INTO repos (path, last_opened) VALUES ('/legacy', 100);",
+            )
+            .unwrap();
+        }
+        // Primera apertura migra `trusted` con default 0; segunda apertura es idempotente.
+        let st = Store::open(&d).unwrap();
+        drop(st);
+        let st = Store::open(&d).unwrap();
+        assert!(!st.is_repo_trusted("/legacy").unwrap());
+        assert!(!st.is_repo_trusted("/no-existe").unwrap());
+
+        st.add_repo("/nuevo").unwrap();
+        assert!(!st.is_repo_trusted("/nuevo").unwrap());
+        st.set_repo_trusted("/nuevo", true).unwrap();
+        assert!(st.is_repo_trusted("/nuevo").unwrap());
+        st.set_repo_trusted("/nuevo", false).unwrap();
+        assert!(!st.is_repo_trusted("/nuevo").unwrap());
         let _ = std::fs::remove_file(&d);
     }
 }
