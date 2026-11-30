@@ -987,6 +987,16 @@ async fn pr_checks(path: PathBuf, sha: String) -> Result<Vec<Check>, String> {
 
 #[tauri::command]
 #[specta::specta]
+async fn pr_rerun_failed(path: PathBuf, sha: String) -> Result<u32, String> {
+    blocking(move || {
+        let (t, o, r) = gh_ctx(&path)?;
+        grove_github::rerun_failed_runs(&t, &o, &r, &sha)
+    })
+    .await
+}
+
+#[tauri::command]
+#[specta::specta]
 async fn pr_comments(path: PathBuf, number: u32) -> Result<Vec<Comment>, String> {
     blocking(move || {
         let (t, o, r) = gh_ctx(&path)?;
@@ -1398,6 +1408,31 @@ impl From<grove_dev::DevRunInfo> for DevRunInfoDto {
     }
 }
 
+#[derive(Serialize, Type)]
+pub struct LocalPortDto {
+    port: u16,
+    pid: u32,
+    address: String,
+    process_name: Option<String>,
+    managed_run_id: Option<u32>,
+    managed_task_id: Option<String>,
+    url: String,
+}
+
+impl From<grove_dev::LocalPort> for LocalPortDto {
+    fn from(p: grove_dev::LocalPort) -> Self {
+        Self {
+            port: p.port,
+            pid: p.pid,
+            address: p.address,
+            process_name: p.process_name,
+            managed_run_id: p.managed_run_id.map(|id| id.min(u32::MAX as u64) as u32),
+            managed_task_id: p.managed_task_id,
+            url: p.url,
+        }
+    }
+}
+
 fn registered_repos(db: &Db) -> anyhow::Result<Vec<String>> {
     db.lock().unwrap_or_else(|e| e.into_inner()).repos()
 }
@@ -1550,6 +1585,38 @@ async fn dev_running_tasks(
     }
 }
 
+#[tauri::command]
+#[specta::specta]
+async fn dev_local_ports(
+    db: tauri::State<'_, Db>,
+    runner: tauri::State<'_, Runner>,
+    path: Option<PathBuf>,
+) -> Result<Vec<LocalPortDto>, String> {
+    let runner = std::sync::Arc::clone(&*runner);
+    match path {
+        Some(p) => {
+            let repos = registered_repos(&db).map_err(|e| e.to_string())?;
+            blocking(move || {
+                let (_, canon) = resolve_registered_repo(&repos, &p)?;
+                Ok(runner
+                    .local_ports(Some(&canon))?
+                    .into_iter()
+                    .map(LocalPortDto::from)
+                    .collect())
+            })
+            .await
+        }
+        None => blocking(move || {
+            Ok(runner
+                .local_ports(None)?
+                .into_iter()
+                .map(LocalPortDto::from)
+                .collect())
+        })
+        .await,
+    }
+}
+
 fn specta_builder() -> Builder<tauri::Wry> {
     Builder::<tauri::Wry>::new().commands(collect_commands![
         changes, history, list_repos, add_repo, remove_repo, branch, branches, switch_branch,
@@ -1559,7 +1626,7 @@ fn specta_builder() -> Builder<tauri::Wry> {
         gh_avatars, pull, push, sync_state, repo_private, merge_abort, gh_repos, clone_repo,
         authors, stash_list, stash_push, stash_op, set_repo_meta, stash_files, stash_diff,
         worktree_add, stash_rename, pr_list, pr_detail, pr_create, pr_merge, pr_close,
-        default_branch, pr_checkout, pr_checks, pr_comments, pr_comment, gh_publish, wt_remove,
+        default_branch, pr_checkout, pr_checks, pr_rerun_failed, pr_comments, pr_comment, gh_publish, wt_remove,
         delete_remote_branch, resolve_conflict, merge_continue, ai_settings, set_ai_settings,
         ai_commit_message, list_groups, add_group, delete_group, repo_info, app_ready,
         repos_overview, merge_branch, revert_commit, cherry_pick, sync_repos, tags, create_tag,
@@ -1567,7 +1634,7 @@ fn specta_builder() -> Builder<tauri::Wry> {
         reflog, branch_at, commits_since, reset_to, pull_rebase, set_pull_rebase, theme,
         set_theme, compare_branches, compare_diff, conflict_sides, file_action, ignore_file,
         dev_inspect, dev_init_env, dev_scan_secrets, dev_repo_trusted, dev_set_repo_trusted,
-        dev_start_task, dev_stop_task, dev_running_tasks
+        dev_start_task, dev_stop_task, dev_running_tasks, dev_local_ports
     ])
 }
 

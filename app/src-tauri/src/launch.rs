@@ -113,11 +113,14 @@ pub enum FileAction {
 
 fn is_blocked_windows_executable(path: &Path) -> bool {
     const BLOCKED: &[&str] = &["exe", "bat", "cmd", "vbs", "ps1", "com", "scr", "hta", "msi"];
-    let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
+    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
         return false;
     };
-    let ext = ext.trim_end_matches(['.', ' ']).to_ascii_lowercase();
-    BLOCKED.contains(&ext.as_str())
+    let trimmed = name.trim_end_matches(['.', ' ']);
+    let Some(ext) = Path::new(trimmed).extension().and_then(|e| e.to_str()) else {
+        return false;
+    };
+    BLOCKED.contains(&ext.to_ascii_lowercase().as_str())
 }
 
 /// Acciones sobre un archivo del repo (menú contextual de Cambios).

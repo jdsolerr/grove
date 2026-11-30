@@ -239,6 +239,7 @@ fn api(method: &str, token: &str, path: &str, body: Option<serde_json::Value>) -
     let mut r = match (method, body) {
         ("GET", _) => h!(a.get(&url)).call(),
         ("POST", Some(b)) => h!(a.post(&url)).send_json(b),
+        ("POST", None) => h!(a.post(&url)).send_empty(),
         ("PUT", Some(b)) => h!(a.put(&url)).send_json(b),
         ("PATCH", Some(b)) => h!(a.patch(&url)).send_json(b),
         _ => bail!("llamada a la API no válida"),
@@ -379,6 +380,48 @@ pub fn pr_checks(token: &str, owner: &str, repo: &str, sha: &str) -> Result<Vec<
                 .collect()
         })
         .unwrap_or_default())
+}
+
+fn failed_run_ids_from(v: &serde_json::Value) -> Vec<u64> {
+    v["workflow_runs"]
+        .as_array()
+        .map(|runs| {
+            runs.iter()
+                .filter(|run| {
+                    matches!(
+                        run["conclusion"].as_str(),
+                        Some("failure" | "timed_out" | "cancelled" | "startup_failure")
+                    )
+                })
+                .filter_map(|run| run["id"].as_u64())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Re-lanza los jobs fallidos de los workflow runs de GitHub Actions asociados a `sha`.
+pub fn rerun_failed_runs(token: &str, owner: &str, repo: &str, sha: &str) -> Result<u32> {
+    if sha.is_empty() || !sha.bytes().all(|b| b.is_ascii_hexdigit()) {
+        bail!("sha no válido");
+    }
+    let v = api(
+        "GET",
+        token,
+        &format!("/repos/{owner}/{repo}/actions/runs?head_sha={sha}&per_page=20"),
+        None,
+    )?;
+    let run_ids = failed_run_ids_from(&v);
+    let mut rerun_count: u32 = 0;
+    for run_id in run_ids {
+        api(
+            "POST",
+            token,
+            &format!("/repos/{owner}/{repo}/actions/runs/{run_id}/rerun-failed-jobs"),
+            None,
+        )?;
+        rerun_count = rerun_count.saturating_add(1);
+    }
+    Ok(rerun_count)
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -527,5 +570,26 @@ mod tests {
         assert_eq!(parse_poll(&json!({"access_token":"t","refresh_token":"r","expires_in":10}), "c").unwrap(), Poll::Done(Session { access: "t".into(), refresh: Some("r".into()), expires_at: Some(now() + 10), client_id: "c".into() }));
         assert!(parse_poll(&json!({"error":"expired_token"}), "c").is_err());
         assert!(parse_poll(&json!({"error":"access_denied"}), "c").is_err());
+    }
+
+    #[test]
+    fn failed_runs_extraction_and_sha_validation() {
+        let payload = json!({
+            "workflow_runs": [
+                { "id": 101, "conclusion": "success" },
+                { "id": 102, "conclusion": "failure" },
+                { "id": 103, "conclusion": "timed_out" },
+                { "id": 104, "conclusion": "cancelled" },
+                { "id": 105, "conclusion": "startup_failure" },
+                { "id": 106, "conclusion": "skipped" },
+                { "id": 107, "conclusion": null }
+            ]
+        });
+        assert_eq!(failed_run_ids_from(&payload), vec![102, 103, 104, 105]);
+        assert_eq!(failed_run_ids_from(&json!({})), Vec::<u64>::new());
+
+        assert!(rerun_failed_runs("t", "o", "r", "").is_err());
+        assert!(rerun_failed_runs("t", "o", "r", "deadbeef; rm -rf").is_err());
+        assert!(rerun_failed_runs("t", "o", "r", "not-hex!").is_err());
     }
 }

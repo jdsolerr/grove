@@ -1668,6 +1668,22 @@ select.sel { width: 100%; }
 .chk-pill.success { border-color: var(--plus); color: var(--plus); }
 .chk-pill.failure { border-color: var(--minus); color: var(--minus); }
 .chk-pill.pending { border-color: var(--mod); color: var(--mod); }
+.btn.sm.rerun-btn {
+  margin-left: auto;
+  border-color: color-mix(in srgb, var(--del) 45%, var(--border));
+  background: var(--del-bg);
+  color: var(--minus);
+  font-weight: 600;
+}
+.btn.sm.rerun-btn:hover:not(:disabled) {
+  border-color: var(--minus);
+  background: color-mix(in srgb, var(--del) 18%, var(--box));
+}
+.rerun-note {
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--plus);
+}
 .subtabs {
   display: flex;
   flex: none;
@@ -2121,6 +2137,50 @@ select.sel { width: 100%; }
   flex: none;
 }
 .dev-run-name { font-weight: 600; font-size: 12px; color: var(--text); }
+.dev-port-list { display: flex; flex-direction: column; gap: 6px; }
+.dev-port-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 7px 9px;
+  border-radius: 10px;
+  background: var(--box);
+  border: 1px solid var(--border);
+}
+.dev-port-item .grow { min-width: 0; }
+.dev-port-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--text2);
+  flex: none;
+}
+.dev-port-dot.managed {
+  background: var(--accent);
+  box-shadow: 0 0 0 3px var(--accent-ring);
+}
+.dev-port-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+.dev-port-num {
+  font-weight: 700;
+  font-size: 12px;
+  color: var(--text);
+  flex: none;
+}
+.dev-port-proc {
+  font-size: 11.5px;
+  color: var(--text2);
+}
+.dev-port-meta {
+  display: block;
+  font-size: 10.5px;
+  color: var(--text2);
+  margin-top: 1px;
+}
 
 .dev-main {
   flex: 1;
@@ -2258,6 +2318,62 @@ select.sel { width: 100%; }
   color: var(--minus);
 }
 .dev-task-stop:hover { background: var(--del-bg); }
+
+.dev-ports-bar {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 8px 12px;
+  border-radius: 12px;
+  background: var(--box);
+  border: 1px solid var(--border);
+  flex-wrap: wrap;
+}
+.dev-ports-bar-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11.5px;
+  color: var(--text);
+  flex: none;
+}
+.dev-ports-bar-label .icon { color: var(--accent-strong); }
+.dev-ports-bar-list {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.dev-port-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 3px 10px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--alt);
+  color: var(--text);
+  font-size: 11px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: border-color 140ms ease, background-color 140ms ease;
+}
+.dev-port-chip:hover {
+  border-color: var(--accent);
+  background: var(--hover);
+}
+.dev-port-chip.managed {
+  background: var(--selected);
+  border-color: color-mix(in srgb, var(--accent) 45%, var(--border));
+  color: var(--accent-strong);
+}
+.dev-port-chip-proc {
+  font-size: 10.5px;
+  color: var(--text2);
+}
 
 .dev-console {
   flex: 1;

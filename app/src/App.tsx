@@ -18,6 +18,7 @@ import {
   type DevOutputEvent,
   type DevRunInfo,
   type DevTask,
+  type LocalPortDto,
   normWtPath,
   type SecretFinding,
 } from "./components/devTypes";
@@ -587,6 +588,7 @@ export default function App() {
     });
     const codeText = p.code === null || p.code === undefined ? "señal" : `código ${p.code}`;
     appendDevLog(wtKey, p.run_id, p.task_id, p.success ? "info" : "err", `[finalizado ${p.task_id} · ${codeText}]\n`);
+    if (tab() === "dev") refDevPorts();
   });
   onCleanup(() => undevExit.then((f) => f()));
 
@@ -597,6 +599,11 @@ export default function App() {
   const [devTrusted, { refetch: refDevTrusted, mutate: setDevTrustedMut }] = createResource(
     () => (tab() === "dev" && cur() ? cur() : undefined),
     (p) => (devCmds.devRepoTrusted ? devCmds.devRepoTrusted(p) : Promise.resolve(false)),
+  );
+  const [devPorts, { refetch: refDevPorts }] = createResource(
+    () => (tab() === "dev" && cur() ? cur() : undefined),
+    (p): Promise<LocalPortDto[]> =>
+      devCmds.devLocalPorts ? devCmds.devLocalPorts(p).catch(() => []) : Promise.resolve([]),
   );
 
   async function initDevEnv() {
@@ -914,10 +921,35 @@ export default function App() {
   }
   const [prView, setPrView] = createSignal<"files" | "talk">("files");
   createEffect(() => { prSel(); setPrView("files"); });
-  const [checks] = createResource(
+  const [checks, { refetch: refChecks }] = createResource(
     () => (tab() === "prs" && cur() && prd()?.head_sha ? ([cur()!, prd()!.head_sha] as const) : undefined),
     ([p, sha]) => commands.prChecks(p, sha).catch(() => []),
   );
+  const [rerunning, setRerunning] = createSignal(false);
+  const [rerunMsg, setRerunMsg] = createSignal("");
+  let rerunTimer: ReturnType<typeof setTimeout> | undefined;
+  createEffect(() => { prSel(); prd()?.head_sha; setRerunMsg(""); });
+  onCleanup(() => { if (rerunTimer) clearTimeout(rerunTimer); });
+
+  async function rerunFailedChecks(sha: string) {
+    const p = cur();
+    if (!p || !sha || !commands.prRerunFailed || rerunning()) return;
+    setRerunning(true); setErr(""); setRerunMsg("");
+    try {
+      const count = Number((await commands.prRerunFailed(p, sha)) ?? 0);
+      const msg = count > 0
+        ? `Relanzado${count === 1 ? "" : "s"} ${count} ${count === 1 ? "workflow fallido" : "workflows fallidos"}.`
+        : "No se encontraron workflows fallidos para relanzar.";
+      setRerunMsg(msg);
+      setNote(msg);
+      if (rerunTimer) clearTimeout(rerunTimer);
+      rerunTimer = setTimeout(() => setRerunMsg(""), 6000);
+      await refChecks();
+    } catch (e) {
+      setErr(String(e));
+    }
+    setRerunning(false);
+  }
   const [comments, { refetch: refComments }] = createResource(() => (tab() === "prs" && cur() && prSel() !== undefined ? ([cur()!, prSel()!] as const) : undefined), ([p, n]) => commands.prComments(p, n));
   const [newComment, setNewComment] = createSignal("");
   const sendComment = (n: number) => prAct(async () => { await commands.prComment(cur()!, n, newComment()); setNewComment(""); refComments(); });
@@ -1317,16 +1349,18 @@ export default function App() {
   const palItems = createMemo<PalItem[]>(() => {
     if (!palOpen()) return [];
     const q = palQ().trim(), has = !!cur();
+    const mod = isMac ? "⌘" : "Ctrl+";
+    const shiftMod = isMac ? "⌘⇧" : "Ctrl+⇧+";
     const go = (t: "changes" | "history" | "prs" | "dev") => () => setTab(t);
     const actions: PalItem[] = [
       ...(has ? [
-        { id: "a-sync", group: "Acciones", icon: "sync", label: "Sincronizar (fetch, pull o push según el estado)", hint: "⌘⇧P", run: () => doSync() },
-        { id: "a-fetch", group: "Acciones", icon: "sync", label: "Fetch origin", hint: "⌘⇧F", run: () => doSync(false, "fetch") },
+        { id: "a-sync", group: "Acciones", icon: "sync", label: "Sincronizar (fetch, pull o push según el estado)", hint: `${shiftMod}P`, run: () => doSync() },
+        { id: "a-fetch", group: "Acciones", icon: "sync", label: "Fetch origin", hint: `${shiftMod}F`, run: () => doSync(false, "fetch") },
         { id: "a-branch", group: "Acciones", icon: "gitBranch", label: "Nueva rama…", run: () => { setNewBranch(""); setCreating(true); } },
-        { id: "a-changes", group: "Acciones", icon: "diffModified", label: "Ir a Cambios", hint: "⌘1", run: go("changes") },
-        { id: "a-history", group: "Acciones", icon: "history", label: "Ir a Historial", hint: "⌘2", run: go("history") },
-        { id: "a-prs", group: "Acciones", icon: "gitMerge", label: "Ir a Pull Requests", hint: "⌘3", run: go("prs") },
-        { id: "a-dev", group: "Acciones", icon: "terminal", label: "Ir a Entorno", hint: "⌘4", run: go("dev") },
+        { id: "a-changes", group: "Acciones", icon: "diffModified", label: "Ir a Cambios", hint: `${mod}1`, run: go("changes") },
+        { id: "a-history", group: "Acciones", icon: "history", label: "Ir a Historial", hint: `${mod}2`, run: go("history") },
+        { id: "a-prs", group: "Acciones", icon: "gitMerge", label: "Ir a Pull Requests", hint: `${mod}3`, run: go("prs") },
+        { id: "a-dev", group: "Acciones", icon: "terminal", label: "Ir a Entorno", hint: `${mod}4`, run: go("dev") },
         { id: "a-stash", group: "Acciones", icon: "archive", label: "Ver stashes", run: () => { setTab("changes"); setStashSel(undefined); setStashEdit(undefined); refStash(); setStashMode(true); } },
         { id: "a-compare", group: "Acciones", icon: "gitMerge", label: "Comparar ramas…", run: () => openCompare() },
         { id: "a-reflog", group: "Acciones", icon: "history", label: "Recuperar commits perdidos (reflog)…", run: () => { setTab("history"); setReflogOpen(true); } },
@@ -2190,8 +2224,11 @@ export default function App() {
                 error={devError() || (devReport.error ? String(devReport.error) : "")}
                 trusted={devTrusted()}
                 runs={activeDevRuns()}
+                ports={devPorts() ?? []}
+                portsLoading={devPorts.loading}
                 envBusy={devEnvBusy()}
-                onRefresh={() => { refDevReport(); refDevTrusted(); }}
+                onRefresh={() => { refDevReport(); refDevTrusted(); refDevPorts(); }}
+                onScanPorts={() => refDevPorts()}
                 onInitEnv={initDevEnv}
                 onOpenUrl={(u) => openUrl(u).catch(() => {})}
                 onStopTask={stopDevTask}
@@ -2322,7 +2359,12 @@ export default function App() {
                     <span>{aiBusy() ? "Redactando…" : "Sugerir con IA"}</span>
                   </button>
                   <button class="ibtn ai-cfg" onClick={openAiDlg} title="Configuración de IA"><Icon name="settings" size={15} /></button>
-                  <button class="btn primary grow" disabled={!finalSummary() || (!included().length && !amend()) || committing()} onClick={doCommit}>
+                  <button
+                    class="btn primary grow"
+                    disabled={!finalSummary() || (!included().length && !amend()) || committing()}
+                    onClick={doCommit}
+                    title={`Confirmar commit (${isMac ? "⌘⏎" : "Ctrl+⏎"})`}
+                  >
                     {committing() ? "Haciendo commit…" : amend() ? <>Actualizar último commit en <b>{branch() ?? "…"}</b></> : <>Hacer commit a <b>{branch() ?? "…"}</b></>}
                   </button>
                 </div>
@@ -2396,9 +2438,12 @@ export default function App() {
                 trusted={devTrusted()}
                 trustBusy={devTrustBusy()}
                 runs={activeDevRuns()}
+                ports={devPorts() ?? []}
+                portsLoading={devPorts.loading}
                 logs={activeDevLogs()}
                 startingTaskId={devStartingTaskId()}
                 onTrustRepo={trustActiveRepo}
+                onScanPorts={() => refDevPorts()}
                 onStartTask={startDevTask}
                 onStopTask={stopDevTask}
                 onStopAllWorktree={stopAllDevWorktree}
@@ -2526,6 +2571,21 @@ export default function App() {
                       <div class="checks">
                         <b class={checks()!.some((c) => c.state === "failure") ? "bad" : checks()!.some((c) => c.state === "pending") ? "wait" : "ok"}>{checksSummary()}</b>
                         <For each={checks()}>{(c) => <button class={`chk-pill ${c.state}`} title={c.name} onClick={() => c.url && openUrl(c.url)}>{c.name}</button>}</For>
+                        <Show when={checks()!.some((c) => c.state === "failure")}>
+                          <button
+                            type="button"
+                            class="btn sm rerun-btn"
+                            disabled={rerunning()}
+                            onClick={() => rerunFailedChecks(d.head_sha)}
+                            title="Volver a ejecutar los workflows fallidos de GitHub Actions"
+                          >
+                            <span classList={{ spin: rerunning() }}><Icon name="sync" size={12} /></span>
+                            <span>{rerunning() ? "Relanzando…" : "Re-ejecutar fallidos"}</span>
+                          </button>
+                        </Show>
+                        <Show when={rerunMsg()}>
+                          <span class="rerun-note">{rerunMsg()}</span>
+                        </Show>
                       </div>
                     </Show>
                     <div class="subtabs">

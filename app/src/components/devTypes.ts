@@ -4,6 +4,7 @@ import {
   type DevTask,
   type EnvReportDto_Serialize,
   type EnvStatus_Serialize,
+  type LocalPortDto_Serialize,
   type NodeInfo,
   type PythonInfo,
   type RustInfo,
@@ -13,6 +14,7 @@ import {
 export type EnvStatus = EnvStatus_Serialize;
 export type EnvReport = EnvReportDto_Serialize;
 export type DevRunInfo = DevRunInfoDto;
+export type LocalPortDto = LocalPortDto_Serialize;
 export type { DevTask, NodeInfo, PythonInfo, RustInfo, SecretFinding };
 
 export type DevOutputEvent = {

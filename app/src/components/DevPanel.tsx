@@ -1,6 +1,13 @@
 import { createEffect, createSignal, For, Show } from "solid-js";
 import { Icon } from "../icons";
-import { type DevLogLine, type DevRunInfo, type DevTask, type EnvReport, shortLocalUrl } from "./devTypes";
+import {
+  type DevLogLine,
+  type DevRunInfo,
+  type DevTask,
+  type EnvReport,
+  type LocalPortDto,
+  shortLocalUrl,
+} from "./devTypes";
 
 const stackLabel = (s: string) =>
   s === "node" ? "Node.js" : s === "rust" ? "Rust" : s === "python" ? "Python" : s === "deno" ? "Deno" : s;
@@ -12,8 +19,11 @@ export interface DevSidebarProps {
   error: string;
   trusted: boolean | undefined;
   runs: DevRunInfo[];
+  ports: LocalPortDto[];
+  portsLoading: boolean;
   envBusy: boolean;
   onRefresh: () => void;
+  onScanPorts: () => void;
   onInitEnv: () => void;
   onOpenUrl: (url: string) => void;
   onStopTask: (runId: number) => void;
@@ -194,7 +204,80 @@ export function DevSidebar(props: DevSidebarProps) {
                 </Show>
               </section>
 
-              {/* Tarjeta 3: Procesos activos */}
+              {/* Tarjeta 3: Puertos Locales (LISTEN) */}
+              <section class="dev-card dev-ports-card">
+                <div class="dev-card-head">
+                  <span class="dev-card-title">
+                    <Icon name="monitor" size={14} />
+                    <b>Puertos Locales (LISTEN)</b>
+                  </span>
+                  <button
+                    type="button"
+                    class="btn sm"
+                    disabled={props.portsLoading}
+                    onClick={props.onScanPorts}
+                    title="Escanear puertos locales en escucha (LISTEN)"
+                  >
+                    <span classList={{ spin: props.portsLoading }}><Icon name="sync" size={12} /></span>
+                    <span>Escanear</span>
+                  </button>
+                </div>
+
+                <Show
+                  when={props.ports.length > 0}
+                  fallback={
+                    <small class="dev-muted-note">
+                      {props.portsLoading
+                        ? "Escaneando puertos locales…"
+                        : "Sin puertos locales en escucha (LISTEN)."}
+                    </small>
+                  }
+                >
+                  <div class="dev-port-list">
+                    <For each={props.ports}>
+                      {(pt) => {
+                        const targetUrl = () => pt.url || `http://localhost:${pt.port}`;
+                        const isManaged = () => pt.managed_run_id !== null;
+                        return (
+                          <div class="dev-port-item">
+                            <span class="dev-port-dot" classList={{ managed: isManaged() }} />
+                            <div class="grow">
+                              <div class="dev-port-head">
+                                <span class="dev-port-num mono">:{pt.port}</span>
+                                <span class="dev-port-proc ellip" title={pt.process_name ?? `PID ${pt.pid}`}>
+                                  {pt.process_name ?? "proceso"}
+                                </span>
+                                <Show
+                                  when={isManaged()}
+                                  fallback={<span class="dev-pill">Externo</span>}
+                                >
+                                  <span
+                                    class="dev-pill accent"
+                                    title={pt.managed_task_id ? `Tarea Grove: ${pt.managed_task_id}` : "Gestionado por Grove"}
+                                  >
+                                    Grove
+                                  </span>
+                                </Show>
+                              </div>
+                              <small class="dev-port-meta mono">PID {pt.pid} · {pt.address}</small>
+                            </div>
+                            <button
+                              type="button"
+                              class="dev-url-badge"
+                              title={`Abrir ${targetUrl()} en el navegador`}
+                              onClick={() => props.onOpenUrl(targetUrl())}
+                            >
+                              {shortLocalUrl(targetUrl())} ↗
+                            </button>
+                          </div>
+                        );
+                      }}
+                    </For>
+                  </div>
+                </Show>
+              </section>
+
+              {/* Tarjeta 4: Procesos activos */}
               <section class="dev-card">
                 <div class="dev-card-head">
                   <span class="dev-card-title">
@@ -258,9 +341,12 @@ export interface DevPanelProps {
   trusted: boolean | undefined;
   trustBusy: boolean;
   runs: DevRunInfo[];
+  ports: LocalPortDto[];
+  portsLoading: boolean;
   logs: DevLogLine[];
   startingTaskId: string | undefined;
   onTrustRepo: () => void;
+  onScanPorts: () => void;
   onStartTask: (task: DevTask) => void;
   onStopTask: (runId: number) => void;
   onStopAllWorktree: () => void;
@@ -428,6 +514,57 @@ export function DevPanel(props: DevPanelProps) {
             </For>
           </div>
         </Show>
+      </section>
+
+      {/* Franja compacta de Puertos Locales (LISTEN) */}
+      <section class="dev-ports-bar" aria-label="Puertos locales en escucha">
+        <span class="dev-ports-bar-label">
+          <Icon name="monitor" size={13} />
+          <b>Puertos LISTEN</b>
+        </span>
+        <div class="dev-ports-bar-list">
+          <Show
+            when={props.ports.length > 0}
+            fallback={
+              <small class="dev-muted-note">
+                {props.portsLoading ? "Escaneando…" : "Sin puertos en escucha"}
+              </small>
+            }
+          >
+            <For each={props.ports}>
+              {(pt) => {
+                const targetUrl = () => pt.url || `http://localhost:${pt.port}`;
+                const isManaged = () => pt.managed_run_id !== null;
+                return (
+                  <button
+                    type="button"
+                    class="dev-port-chip"
+                    classList={{ managed: isManaged() }}
+                    title={`${pt.process_name ?? "Proceso"} (PID ${pt.pid}) · Abrir ${targetUrl()}`}
+                    onClick={() => props.onOpenUrl(targetUrl())}
+                  >
+                    <span class="dev-port-dot" classList={{ managed: isManaged() }} />
+                    <span class="mono">{shortLocalUrl(targetUrl())}</span>
+                    <Show when={pt.process_name}>
+                      <small class="dev-port-chip-proc">{pt.process_name}</small>
+                    </Show>
+                    <span aria-hidden="true">↗</span>
+                  </button>
+                );
+              }}
+            </For>
+          </Show>
+        </div>
+        <button
+          type="button"
+          class="btn sm"
+          disabled={props.portsLoading}
+          onClick={props.onScanPorts}
+          title="Escanear puertos locales en escucha (LISTEN)"
+        >
+          <span classList={{ spin: props.portsLoading }}><Icon name="sync" size={12} /></span>
+          <span>Escanear</span>
+        </button>
       </section>
 
       {/* Consola Compacta Integrada */}

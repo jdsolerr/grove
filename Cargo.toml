@@ -4,3 +4,7 @@ members = ["crates/*", "app/src-tauri"]
 
 [profile.release]
 lto = "thin"
+strip = true
+panic = "abort"
+codegen-units = 1
+overflow-checks = true
