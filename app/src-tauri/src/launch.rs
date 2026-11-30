@@ -117,10 +117,11 @@ fn is_blocked_windows_executable(path: &Path) -> bool {
     let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
         return false;
     };
-    // Windows ignora puntos/espacios finales: "evil.cmd." se ejecuta como "evil.cmd".
-    let name = name.trim_end_matches(['.', ' ']);
-    name.rsplit_once('.')
-        .is_some_and(|(_, ext)| BLOCKED.contains(&ext.to_ascii_lowercase().as_str()))
+    let trimmed = name.trim_end_matches(['.', ' ']);
+    let Some(ext) = Path::new(trimmed).extension().and_then(|e| e.to_str()) else {
+        return false;
+    };
+    BLOCKED.contains(&ext.to_ascii_lowercase().as_str())
 }
 
 /// Acciones sobre un archivo del repo (menú contextual de Cambios).

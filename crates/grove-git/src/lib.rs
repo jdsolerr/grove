@@ -1116,13 +1116,92 @@ pub fn push(path: &Path, token: Option<&str>, force: bool, on: &mut dyn FnMut(&s
     git_net(path, &args, token, on)
 }
 
-/// `git clone url parent/name`. `parent` debe existir; falla si el destino ya existe.
-pub fn clone(parent: &Path, url: &str, name: &str, token: Option<&str>, on: &mut dyn FnMut(&str, u32)) -> Result<std::path::PathBuf> {
+/// Valida que una URL de clonado use un protocolo de red seguro (`https://`, `http://`, `ssh://`
+/// o SCP `<user>@<host>:<path>`), rechazando esquemas peligrosos (`file://`, `ext::`, `fd::`,
+/// `ftp://`, `git::`), rutas locales y argumentos con `-` inicial.
+pub fn validate_clone_url(url: &str) -> Result<()> {
+    if url.is_empty() || url.starts_with('-') || url.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        bail!("URL de clonado no válida");
+    }
+
+    if let Some(rest) = url
+        .strip_prefix("https://")
+        .or_else(|| url.strip_prefix("http://"))
+        .or_else(|| url.strip_prefix("ssh://"))
+    {
+        if rest.starts_with('-') {
+            bail!("URL de clonado no válida");
+        }
+        let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+        if authority.is_empty() || authority.contains('\\') {
+            bail!("URL de clonado sin host válido");
+        }
+        let host_port = match authority.rsplit_once('@') {
+            Some((user, host)) if !user.is_empty() && !user.starts_with('-') => host,
+            Some(_) => bail!("URL de clonado no válida"),
+            None => authority,
+        };
+        let host = if let Some(after_open) = host_port.strip_prefix('[') {
+            let Some((v6, after_close)) = after_open.split_once(']') else {
+                bail!("URL de clonado sin host válido");
+            };
+            if v6.is_empty()
+                || (!after_close.is_empty()
+                    && !after_close
+                        .strip_prefix(':')
+                        .is_some_and(|p| !p.is_empty() && p.chars().all(|c| c.is_ascii_digit())))
+            {
+                bail!("URL de clonado sin host válido");
+            }
+            v6
+        } else {
+            let h = match host_port.split_once(':') {
+                Some((h, port)) => {
+                    if port.is_empty() || !port.chars().all(|c| c.is_ascii_digit()) {
+                        bail!("URL de clonado no válida");
+                    }
+                    h
+                }
+                None => host_port,
+            };
+            if h.contains("::") {
+                bail!("URL de clonado no válida");
+            }
+            h
+        };
+        if host.is_empty() || host.starts_with('-') {
+            bail!("URL de clonado sin host válido");
+        }
+        return Ok(());
+    }
+
+    // Formato SCP: <user>@<host>:<path> (sin `://` ni `::` tipo ext::/fd::/git::).
+    if url.contains("://") || url.contains("::") {
+        bail!("protocolo de clonado no permitido");
+    }
+    let Some((user, rhs)) = url.split_once('@') else {
+        bail!("URL de clonado no permitida: usa https://, http://, ssh:// o git@host:owner/repo");
+    };
+    let Some((host, path)) = rhs.split_once(':') else {
+        bail!("URL de clonado no válida");
+    };
+    if user.is_empty()
+        || user.starts_with('-')
+        || user.contains(['/', '\\', ':'])
+        || host.is_empty()
+        || host.starts_with('-')
+        || host.contains(['/', '\\', '@', ':'])
+        || path.is_empty()
+        || path.starts_with('-')
+    {
+        bail!("URL de clonado no válida");
+    }
+    Ok(())
+}
+
+fn clone_inner(parent: &Path, url: &str, name: &str, token: Option<&str>, on: &mut dyn FnMut(&str, u32)) -> Result<std::path::PathBuf> {
     if name.is_empty() || name.contains(['/', '\\']) || name == "." || name == ".." {
         bail!("nombre de carpeta no válido");
-    }
-    if url.starts_with('-') {
-        bail!("URL no válida");
     }
     let dest = parent.join(name);
     if dest.exists() {
@@ -1130,6 +1209,17 @@ pub fn clone(parent: &Path, url: &str, name: &str, token: Option<&str>, on: &mut
     }
     git_net(parent, &["clone", "--", url, name], token, on)?;
     Ok(dest)
+}
+
+/// `git clone url parent/name`. `parent` debe existir; falla si el destino ya existe.
+pub fn clone(parent: &Path, url: &str, name: &str, token: Option<&str>, on: &mut dyn FnMut(&str, u32)) -> Result<std::path::PathBuf> {
+    validate_clone_url(url)?;
+    clone_inner(parent, url, name, token, on)
+}
+
+#[cfg(test)]
+fn clone_local_for_test(parent: &Path, url: &str, name: &str, token: Option<&str>, on: &mut dyn FnMut(&str, u32)) -> Result<std::path::PathBuf> {
+    clone_inner(parent, url, name, token, on)
 }
 
 /// Descarga el PR `number` (también de forks: `pull/N/head`) y cambia a la rama local `pr-N`.
@@ -1586,16 +1676,44 @@ mod tests {
 
     #[test]
     fn clone_validates_and_reports_progress() {
+        for ok in [
+            "https://github.com/org/repo.git",
+            "http://localhost:3000/org/repo.git",
+            "ssh://git@github.com/org/repo.git",
+            "https://[::1]:8443/org/repo.git",
+            "git@github.com:org/repo.git",
+        ] {
+            assert!(validate_clone_url(ok).is_ok(), "esperaba válido: {ok}");
+        }
+        for bad in [
+            "file:///tmp/repo",
+            "ext::sh -c",
+            "ext::sh",
+            "fd::1",
+            "ftp://example.com/repo.git",
+            "git::https://example.com/repo.git",
+            "/tmp/repo",
+            "--upload-pack=x",
+            "https://-evil.com/repo.git",
+            "https://github.com/org/repo with space",
+        ] {
+            assert!(validate_clone_url(bad).is_err(), "esperaba rechazo: {bad}");
+        }
+
         let d = repo("cl");
         let parent = std::env::temp_dir().join(format!("grove-git-clp-{}", std::process::id()));
         let _ = fs::remove_dir_all(&parent);
         fs::create_dir_all(&parent).unwrap();
         let src = format!("file://{}", d.display());
         assert!(clone(&parent, "--upload-pack=x", "a", None, &mut |_, _| {}).is_err());
-        assert!(clone(&parent, &src, "../x", None, &mut |_, _| {}).is_err());
-        let dest = clone(&parent, &src, "copia", None, &mut |_, _| {}).unwrap();
+        assert!(clone(&parent, "file:///tmp/repo", "a", None, &mut |_, _| {}).is_err());
+        assert!(clone(&parent, "ext::sh -c", "a", None, &mut |_, _| {}).is_err());
+        assert!(clone(&parent, "fd::1", "a", None, &mut |_, _| {}).is_err());
+        assert!(clone(&parent, &src, "a", None, &mut |_, _| {}).is_err());
+        assert!(clone_local_for_test(&parent, &src, "../x", None, &mut |_, _| {}).is_err());
+        let dest = clone_local_for_test(&parent, &src, "copia", None, &mut |_, _| {}).unwrap();
         assert!(dest.join("a").exists());
-        assert!(clone(&parent, &src, "copia", None, &mut |_, _| {}).is_err()); // ya existe
+        assert!(clone_local_for_test(&parent, &src, "copia", None, &mut |_, _| {}).is_err()); // ya existe
         for p in [&d, &parent] { let _ = fs::remove_dir_all(p); }
     }
 

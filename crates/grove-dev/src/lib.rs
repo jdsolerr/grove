@@ -1,5 +1,5 @@
-//! Capacidades de entorno, guardia pre-commit de secretos y ejecutor seguro de tareas por worktree.
-//! Crate Rust puro sin acoplamiento a Tauri ni bloques `unsafe`.
+//! Capacidades de entorno, guardia pre-commit de secretos, ejecutor seguro de tareas por worktree
+//! y detección nativa de puertos locales. Crate Rust puro sin acoplamiento a Tauri.
 
 use anyhow::{Context, Result, bail};
 use regex::Regex;
@@ -130,6 +130,22 @@ pub struct DevExitEvent {
     pub worktree: String,
     pub code: Option<i32>,
     pub success: bool,
+}
+
+// ============================================================================
+// Tipos públicos: Puertos locales (`list_local_ports` / `DevRunner::local_ports`)
+// ============================================================================
+
+/// Puerto TCP local en estado `LISTEN` detectado de forma nativa.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, specta::Type)]
+pub struct LocalPort {
+    pub port: u16,
+    pub pid: u32,
+    pub address: String,
+    pub process_name: Option<String>,
+    pub managed_run_id: Option<u64>,
+    pub managed_task_id: Option<String>,
+    pub url: String,
 }
 
 /// Callbacks emitidos por `DevRunner` para desacoplar la capa de eventos (Tauri u otra).
@@ -1339,6 +1355,15 @@ impl DevRunner {
         }
         Ok(())
     }
+
+    /// Lista puertos TCP locales en `LISTEN`, priorizando los asociados al `worktree` indicado.
+    pub fn local_ports(&self, worktree: Option<&Path>) -> Result<Vec<LocalPort>> {
+        let runs = match worktree {
+            Some(wt) => self.runs_for_worktree(wt)?,
+            None => self.list_runs(),
+        };
+        list_local_ports(&runs)
+    }
 }
 
 impl Drop for DevRunner {
@@ -1391,6 +1416,300 @@ fn spawn_stream_reader<R: Read + Send + 'static>(
             }
         }
     })
+}
+
+// ============================================================================
+// 4. Escaneo nativo de Puertos Locales (`list_local_ports`)
+// ============================================================================
+
+#[cfg(windows)]
+mod win_ports {
+    use super::{DevRunInfo, LocalPort};
+    use anyhow::{Context, Result, bail};
+    use std::collections::{HashMap, HashSet};
+    use std::net::{Ipv4Addr, Ipv6Addr};
+    use std::path::Path;
+    use windows_sys::Win32::Foundation::{
+        CloseHandle, ERROR_INSUFFICIENT_BUFFER, HANDLE, INVALID_HANDLE_VALUE, NO_ERROR,
+    };
+    use windows_sys::Win32::NetworkManagement::IpHelper::{
+        GetExtendedTcpTable, MIB_TCP_STATE_LISTEN, MIB_TCP6ROW_OWNER_PID,
+        MIB_TCP6TABLE_OWNER_PID, MIB_TCPROW_OWNER_PID, MIB_TCPTABLE_OWNER_PID,
+        TCP_TABLE_OWNER_PID_LISTENER,
+    };
+    use windows_sys::Win32::Networking::WinSock::{AF_INET, AF_INET6};
+    use windows_sys::Win32::System::Threading::{
+        OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+        QueryFullProcessImageNameW,
+    };
+
+    const MAX_TABLE_RETRIES: usize = 4;
+
+    struct ProcessHandle(HANDLE);
+
+    impl Drop for ProcessHandle {
+        fn drop(&mut self) {
+            if !self.0.is_null() && self.0 != INVALID_HANDLE_VALUE {
+                // SAFETY: `self.0` es un HANDLE válido devuelto por `OpenProcess` y se cierra una única vez.
+                unsafe {
+                    CloseHandle(self.0);
+                }
+            }
+        }
+    }
+
+    fn resolve_process_name(pid: u32) -> Option<String> {
+        if pid == 0 {
+            return None;
+        }
+        // SAFETY: `OpenProcess` solo recibe flags enteros y un PID; devuelve NULL si falla o se deniega el acceso.
+        let raw_handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+        if raw_handle.is_null() || raw_handle == INVALID_HANDLE_VALUE {
+            return None;
+        }
+        let handle = ProcessHandle(raw_handle);
+
+        let mut cap = 1024usize;
+        for _ in 0..2 {
+            let mut buf = vec![0u16; cap];
+            let mut len = u32::try_from(buf.len()).ok()?;
+            // SAFETY: `handle.0` es un HANDLE de proceso válido, `buf.as_mut_ptr()` apunta a un buffer writable
+            // de exactamente `len` unidades `u16`, y `&mut len` es un puntero válido.
+            let ok = unsafe {
+                QueryFullProcessImageNameW(
+                    handle.0,
+                    PROCESS_NAME_WIN32,
+                    buf.as_mut_ptr(),
+                    &mut len,
+                )
+            };
+            if ok != 0 {
+                let used = (len as usize).min(buf.len());
+                let full_path = String::from_utf16_lossy(&buf[..used]);
+                return Path::new(&full_path)
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
+            }
+            let err = std::io::Error::last_os_error().raw_os_error();
+            if err == Some(ERROR_INSUFFICIENT_BUFFER as i32) && cap < 32_768 {
+                cap = 32_768;
+                continue;
+            }
+            return None;
+        }
+        None
+    }
+
+    fn query_raw_tcp_table(af: u32) -> Result<(Vec<u64>, usize)> {
+        let mut size: u32 = 0;
+        // SAFETY: Con `pTcpTable = null` y `size = 0`, `GetExtendedTcpTable` no escribe en el puntero de tabla
+        // y solo escribe en `&mut size` el tamaño requerido en bytes.
+        let probe = unsafe {
+            GetExtendedTcpTable(
+                std::ptr::null_mut(),
+                &mut size,
+                0,
+                af,
+                TCP_TABLE_OWNER_PID_LISTENER,
+                0,
+            )
+        };
+        if probe == NO_ERROR && size == 0 {
+            return Ok((Vec::new(), 0));
+        }
+        if probe != ERROR_INSUFFICIENT_BUFFER && probe != NO_ERROR {
+            bail!("GetExtendedTcpTable falló al consultar tamaño (af={af}, err={probe})");
+        }
+        if size == 0 {
+            return Ok((Vec::new(), 0));
+        }
+
+        for _ in 0..MAX_TABLE_RETRIES {
+            let word_len = (size as usize).div_ceil(std::mem::size_of::<u64>()).max(1);
+            let mut buf = vec![0u64; word_len];
+            let mut buf_bytes = u32::try_from(std::mem::size_of_val(buf.as_slice()))
+                .context("la tabla TCP excede u32::MAX bytes")?;
+
+            // SAFETY: `buf.as_mut_ptr()` apunta a un buffer alineado a 8 bytes (>= 4 bytes requeridos por
+            // las tablas MIB_TCP*TABLE_OWNER_PID) con capacidad writable exacta de `buf_bytes` bytes.
+            let rc = unsafe {
+                GetExtendedTcpTable(
+                    buf.as_mut_ptr().cast(),
+                    &mut buf_bytes,
+                    0,
+                    af,
+                    TCP_TABLE_OWNER_PID_LISTENER,
+                    0,
+                )
+            };
+            if rc == NO_ERROR {
+                let valid = (buf_bytes as usize).min(std::mem::size_of_val(buf.as_slice()));
+                return Ok((buf, valid));
+            }
+            if rc == ERROR_INSUFFICIENT_BUFFER {
+                size = buf_bytes.max(size);
+                continue;
+            }
+            bail!("GetExtendedTcpTable falló (af={af}, err={rc})");
+        }
+
+        bail!("GetExtendedTcpTable superó el máximo de reintentos (af={af})")
+    }
+
+    fn tcp_table_rows<Row: Copy>(
+        buf: &[u64],
+        valid_bytes: usize,
+        table_offset: usize,
+    ) -> Result<Vec<Row>> {
+        if buf.is_empty() || valid_bytes < std::mem::size_of::<u32>() {
+            return Ok(Vec::new());
+        }
+        let max_bytes = valid_bytes.min(std::mem::size_of_val(buf));
+        let base_ptr = buf.as_ptr().cast::<u8>();
+
+        // SAFETY: `max_bytes >= size_of::<u32>()` y `buf` está alineado a 8 bytes (>= 4),
+        // por lo que leer `dwNumEntries` al inicio del buffer es válido y alineado.
+        let num_entries = unsafe { std::ptr::read(base_ptr.cast::<u32>()) } as usize;
+        if num_entries == 0 {
+            return Ok(Vec::new());
+        }
+
+        let row_bytes = num_entries
+            .checked_mul(std::mem::size_of::<Row>())
+            .context("overflow al dimensionar filas TCP")?;
+        let end_offset = table_offset
+            .checked_add(row_bytes)
+            .context("overflow al calcular fin de tabla TCP")?;
+        if end_offset > max_bytes {
+            bail!("tabla TCP truncada: requiere {end_offset} bytes, disponibles {max_bytes}");
+        }
+
+        // SAFETY: `table_offset` es el desplazamiento del campo `table`, `end_offset <= max_bytes`
+        // garantiza que los `num_entries` elementos caben dentro de `buf`, y comprobamos alineación.
+        let rows_addr = unsafe { base_ptr.add(table_offset) };
+        if !(rows_addr as usize).is_multiple_of(std::mem::align_of::<Row>()) {
+            bail!("alineación inválida para fila TCP");
+        }
+        // SAFETY: puntero alineado, rango completo válido dentro de `buf` y `Row: Copy`.
+        let rows = unsafe { std::slice::from_raw_parts(rows_addr.cast::<Row>(), num_entries) };
+        Ok(rows.to_vec())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn push_port_entry(
+        port: u16,
+        pid: u32,
+        address: String,
+        run_by_pid: &HashMap<u32, &DevRunInfo>,
+        proc_cache: &mut HashMap<u32, Option<String>>,
+        seen: &mut HashSet<(u16, u32, String)>,
+        out: &mut Vec<LocalPort>,
+    ) {
+        if !(1024..=65535).contains(&port) {
+            return;
+        }
+        if !seen.insert((port, pid, address.clone())) {
+            return;
+        }
+        let process_name = proc_cache
+            .entry(pid)
+            .or_insert_with(|| resolve_process_name(pid))
+            .clone();
+        let run = run_by_pid.get(&pid).copied();
+        out.push(LocalPort {
+            port,
+            pid,
+            address,
+            process_name,
+            managed_run_id: run.map(|r| r.run_id),
+            managed_task_id: run.map(|r| r.task_id.clone()),
+            url: format!("http://localhost:{port}"),
+        });
+    }
+
+    pub(super) fn list_local_ports_win(runs: &[DevRunInfo]) -> Result<Vec<LocalPort>> {
+        let mut run_by_pid: HashMap<u32, &DevRunInfo> = HashMap::with_capacity(runs.len());
+        for run in runs {
+            run_by_pid.entry(run.pid).or_insert(run);
+        }
+
+        let mut proc_cache: HashMap<u32, Option<String>> = HashMap::new();
+        let mut seen: HashSet<(u16, u32, String)> = HashSet::new();
+        let mut out = Vec::new();
+
+        let (v4_buf, v4_valid) = query_raw_tcp_table(AF_INET as u32)?;
+        let v4_rows: Vec<MIB_TCPROW_OWNER_PID> = tcp_table_rows(
+            &v4_buf,
+            v4_valid,
+            std::mem::offset_of!(MIB_TCPTABLE_OWNER_PID, table),
+        )?;
+        for row in v4_rows {
+            if row.dwState != MIB_TCP_STATE_LISTEN as u32 {
+                continue;
+            }
+            let ip = Ipv4Addr::from(row.dwLocalAddr.to_ne_bytes());
+            if ip != Ipv4Addr::LOCALHOST && ip != Ipv4Addr::UNSPECIFIED {
+                continue;
+            }
+            let port = u16::from_be(row.dwLocalPort as u16);
+            push_port_entry(
+                port,
+                row.dwOwningPid,
+                ip.to_string(),
+                &run_by_pid,
+                &mut proc_cache,
+                &mut seen,
+                &mut out,
+            );
+        }
+
+        let (v6_buf, v6_valid) = query_raw_tcp_table(AF_INET6 as u32)?;
+        let v6_rows: Vec<MIB_TCP6ROW_OWNER_PID> = tcp_table_rows(
+            &v6_buf,
+            v6_valid,
+            std::mem::offset_of!(MIB_TCP6TABLE_OWNER_PID, table),
+        )?;
+        for row in v6_rows {
+            if row.dwState != MIB_TCP_STATE_LISTEN as u32 {
+                continue;
+            }
+            let ip = Ipv6Addr::from(row.ucLocalAddr);
+            if ip != Ipv6Addr::LOCALHOST && ip != Ipv6Addr::UNSPECIFIED {
+                continue;
+            }
+            let port = u16::from_be(row.dwLocalPort as u16);
+            push_port_entry(
+                port,
+                row.dwOwningPid,
+                ip.to_string(),
+                &run_by_pid,
+                &mut proc_cache,
+                &mut seen,
+                &mut out,
+            );
+        }
+
+        out.sort_by(|a, b| {
+            (a.managed_run_id.is_none(), a.port, a.pid, &a.address)
+                .cmp(&(b.managed_run_id.is_none(), b.port, b.pid, &b.address))
+        });
+        Ok(out)
+    }
+}
+
+/// Lista los puertos TCP locales en estado `LISTEN` (1024..=65535) cruzados con `runs`.
+pub fn list_local_ports(runs: &[DevRunInfo]) -> Result<Vec<LocalPort>> {
+    #[cfg(windows)]
+    {
+        win_ports::list_local_ports_win(runs)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = runs;
+        Ok(Vec::new())
+    }
 }
 
 // ============================================================================
@@ -1759,5 +2078,64 @@ fn main() {
             .expect("debe emitir DevExitEvent al detener");
         assert_eq!(exit_ev.run_id, info.run_id);
         assert!(!exit_ev.success);
+    }
+
+    #[test]
+    fn list_local_ports_detects_bound_loopback_listener() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let port = listener.local_addr().unwrap().port();
+        let my_pid = std::process::id();
+
+        let ports = list_local_ports(&[]).unwrap();
+
+        #[cfg(windows)]
+        {
+            let found = ports
+                .iter()
+                .find(|p| p.port == port && p.pid == my_pid && p.address == "127.0.0.1")
+                .expect("debe detectar el puerto y PID del TcpListener local");
+            assert_eq!(found.url, format!("http://localhost:{port}"));
+            assert!(found.process_name.is_some());
+            assert_eq!(found.managed_run_id, None);
+            assert_eq!(found.managed_task_id, None);
+
+            let mut seen = std::collections::HashSet::new();
+            for entry in &ports {
+                assert!((1024..=65535).contains(&entry.port));
+                assert!(matches!(
+                    entry.address.as_str(),
+                    "127.0.0.1" | "0.0.0.0" | "::1" | "::"
+                ));
+                assert!(seen.insert((entry.port, entry.pid, entry.address.clone())));
+            }
+
+            let synthetic_run = DevRunInfo {
+                run_id: 99,
+                task_id: "script:dev".to_string(),
+                label: "npm run dev".to_string(),
+                worktree: ".".to_string(),
+                pid: my_pid,
+                started_at: 0,
+                urls: Vec::new(),
+            };
+            let matched = list_local_ports(&[synthetic_run]).unwrap();
+            let first = matched.first().expect("debe tener al menos nuestro puerto");
+            assert_eq!(first.managed_run_id, Some(99));
+            assert_eq!(first.managed_task_id.as_deref(), Some("script:dev"));
+            assert!(matched.iter().any(|p| p.port == port && p.managed_run_id == Some(99)));
+
+            let runner = DevRunner::new();
+            let dir = TempDir::new("ports-wt");
+            assert!(runner.local_ports(None).unwrap().iter().any(|p| p.port == port && p.pid == my_pid));
+            assert!(runner.local_ports(Some(&dir.path)).unwrap().iter().any(|p| p.port == port && p.pid == my_pid));
+        }
+
+        #[cfg(not(windows))]
+        {
+            let _ = (port, my_pid);
+            assert!(ports.is_empty());
+        }
+
+        drop(listener);
     }
 }

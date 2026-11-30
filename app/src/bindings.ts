@@ -75,6 +75,7 @@ export const commands = {
 	defaultBranch: (path: string) => __TAURI_INVOKE<string>("default_branch", { path }),
 	prCheckout: (path: string, number: number) => __TAURI_INVOKE<string>("pr_checkout", { path, number }),
 	prChecks: (path: string, sha: string) => __TAURI_INVOKE<Check[]>("pr_checks", { path, sha }),
+	prRerunFailed: (path: string, sha: string) => __TAURI_INVOKE<number>("pr_rerun_failed", { path, sha }),
 	prComments: (path: string, number: number) => __TAURI_INVOKE<Comment[]>("pr_comments", { path, number }),
 	prComment: (path: string, number: number, body: string) => __TAURI_INVOKE<Comment>("pr_comment", { path, number, body }),
 	/**  Crea el repo en GitHub, lo enlaza como `origin` y sube la rama actual. */
@@ -150,6 +151,7 @@ export const commands = {
 	devStartTask: (path: string, taskId: string) => __TAURI_INVOKE<DevRunInfoDto>("dev_start_task", { path, taskId }),
 	devStopTask: (runId: number) => __TAURI_INVOKE<null>("dev_stop_task", { runId }),
 	devRunningTasks: (path: string | null) => __TAURI_INVOKE<DevRunInfoDto[]>("dev_running_tasks", { path }),
+	devLocalPorts: (path: string | null) => __TAURI_INVOKE<LocalPortDto_Serialize[]>("dev_local_ports", { path }),
 };
 
 /* Types */
@@ -358,6 +360,28 @@ export type HistFilter_Serialize = {
 	file: string | null,
 	rev: string | null,
 	only_new: boolean | null,
+};
+
+export type LocalPortDto = LocalPortDto_Serialize | LocalPortDto_Deserialize;
+
+export type LocalPortDto_Deserialize = {
+	port: number,
+	pid: number,
+	address: string,
+	process_name?: string | null,
+	managed_run_id?: number | null,
+	managed_task_id?: string | null,
+	url: string,
+};
+
+export type LocalPortDto_Serialize = {
+	port: number,
+	pid: number,
+	address: string,
+	process_name: string | null,
+	managed_run_id: number | null,
+	managed_task_id: string | null,
+	url: string,
 };
 
 export type Message = {
