@@ -49,12 +49,14 @@ con tus repositorios organizados en grupos y mensajes de commit asistidos por IA
 - **Nueva interfaz.** Diseño minimalista con tema **claro y oscuro** y selector manual en la barra superior (también en ⌘/Ctrl+K), menú de perfil y ayuda integrada.
 - **Entorno: scripts y tareas por worktree.** Nueva pestaña (⌘/Ctrl+4) que detecta los scripts de `package.json`, Cargo, `uv`, los objetivos del `Makefile` y los `scripts/*.sh` ejecutables, y los lanza con la salida en vivo. **Fija**, reordena (arrastrando) y **oculta** los que quieras; cada sección se pliega. Solo corre en repositorios en los que confíes. [Más detalles](#entorno-scripts-y-tareas).
 - **Pull con cambios sin commitear, sin errores rojos.** Un diálogo te deja **commitear con IA y traer**, **commitear** (título y descripción) o **guardar en un stash y traer**, reaplicando tus cambios después. Si la IA falla, te pide el mensaje sin perder nada.
+- **Puertos locales en escucha** (LISTEN) en Entorno, con el proceso que los abre y enlace directo; los de tareas lanzadas por Grove se distinguen de los externos. Por ahora solo en **Windows**.
+- **Pull Requests:** botón **Re-ejecutar fallidos** para relanzar los workflows de GitHub Actions que fallaron.
 - **Diffs con estadísticas** (+/−) por archivo y visor de diff renovado.
 - **Aviso de posibles secretos** antes de commitear (claves de nube, tokens, `.env`…), sin mostrar nunca los valores.
 - **Controles propios con el mismo diseño**: calendario, desplegables y campo de grupo con sugerencias sustituyen a los nativos del sistema.
 - **IA más pulida:** un destello diagonal indica que está redactando, en lugar del giro anterior.
 - **Renovación automática del token de GitHub** y arranque que ya no se bloquea por el llavero.
-- **Seguridad:** al abrir un archivo en Windows se bloquean los ejecutables (`.exe`, `.bat`, `.cmd`, `.ps1`…), incluso con puntos o espacios finales en el nombre.
+- **Seguridad reforzada:** al abrir un archivo en Windows se bloquean los ejecutables (`.exe`, `.bat`, `.cmd`, `.ps1`…), incluso con puntos o espacios finales; el clonado solo acepta `https://`, `http://`, `ssh://` y `usuario@host:ruta` (se rechazan `file://`, `ext::`, `fd::`…); la URL del proveedor de IA ya no admite IP privadas, locales ni de metadatos de nube (`http://` solo con `localhost`); y el binario release se compila con comprobación de desbordes (y *Control Flow Guard* en Windows).
 
 ---
 
@@ -147,6 +149,7 @@ Se adaptan al tema claro u oscuro de tu GitHub.
 - **Tareas detectadas:** scripts de `package.json`, `cargo check/test/clippy/build/run`, `uv sync`, objetivos del `Makefile` y `scripts/*.sh` ejecutables de la raíz (útil en backends).
 - **Fijar, ordenar y ocultar:** fija las que más usas (arrastra para ordenarlas), oculta las que estorban y pliega cada sección (**Fijados**, **Scripts**, **Ocultos**). Se recuerda por worktree.
 - **Consola en vivo** con la salida de cada tarea, detener, copiar y enlaces `localhost` clicables.
+- **Puertos locales (LISTEN):** lista los puertos TCP abiertos en `localhost` (1024–65535) con su proceso y un botón para abrirlos; marca cuáles lanzó Grove. Solo disponible en Windows por ahora.
 - **Workspace Trust:** nada se ejecuta hasta que confías en el repositorio. Los nombres de tareas y argumentos se validan, no se usa una shell y las rutas no pueden salir del worktree.
 
 ### Stash
@@ -168,6 +171,7 @@ Se adaptan al tema claro u oscuro de tu GitHub.
 ### Pull Requests (GitHub)
 - Listar (abiertos, cerrados, todos), revisar con **diff por archivo**, ver estado de **checks** y **comentarios**, comentar.
 - **Crear**, **fusionar** (merge, squash o rebase), **cerrar** y hacer *checkout* de un PR.
+- **Re-ejecutar fallidos:** si hay checks en rojo, un botón relanza los jobs fallidos de GitHub Actions de ese commit.
 
 ### Interfaz
 - Tema **claro y oscuro** con paleta verde propia: sigue al sistema o lo cambias con el botón de la barra superior.
@@ -318,6 +322,8 @@ grove/
 - **IA apagada por defecto.** Solo se envía algo a un proveedor externo si lo configuras en ⚙, y únicamente el diff recortado de los archivos que marcaste. Su clave vive en el llavero del sistema, nunca en un archivo, y no se reenvía si cambias a otro proveedor.
 - **Fotos de autores:** con sesión iniciada, Grove consulta a GitHub quién es el autor de cada commit y carga su avatar desde `github.com`/`avatars.githubusercontent.com`. Para correos `noreply` de GitHub usa el identificador del propio correo; nunca envía tu correo real ni su hash (Gravatar). Sin sesión se muestran iniciales y no se pide ninguna imagen.
 - **Remotos con credenciales** en la URL se muestran sin ellas.
+- **Clonado acotado:** solo `https://`, `http://`, `ssh://` y `usuario@host:ruta`; esquemas como `file://`, `ext::` o `fd::` y los argumentos que empiezan por `-` se rechazan.
+- **IA sin SSRF:** la URL del proveedor no puede apuntar a IP privadas, locales o de metadatos de nube, ni llevar credenciales. `http://` solo se admite con `localhost`, `127.0.0.1` o `[::1]` (Ollama local).
 - **Ejecución de scripts con confianza explícita:** las tareas de Entorno solo corren en repositorios que marcas como confiables, sin shell y con rutas confinadas al worktree.
 - **Sin push forzado** en la interfaz, para evitar sobrescribir historia remota por accidente.
 
@@ -354,7 +360,7 @@ Grove está en desarrollo activo (v0.1.1). Lo anterior funciona hoy; esto es lo 
 - [ ] Submódulos y Git LFS
 - [ ] Atajos de teclado completos (ya hay ⌘K paleta, ⌘⏎ commit, ⌘⇧P sincronizar, ⌘⇧F fetch, ⌘1/2/3/4 pestañas)
 - [ ] i18n (es/en), accesibilidad completa y navegación por teclado en calendario y desplegables
-- [ ] Entorno: scripts de subcarpetas en monorepos y de `scripts/` en Windows
+- [ ] Entorno: scripts de subcarpetas en monorepos y de `scripts/` en Windows, y puertos locales en macOS y Linux
 - [ ] Actualización automática firmada e integración CLI (`grove .`)
 
 **Metas de rendimiento** (objetivos de diseño, aún sin medir de forma sistemática): arranque en frío por debajo de 400 ms, menos de 150 MB de RAM en reposo y scroll fluido en historiales muy largos.
