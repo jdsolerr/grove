@@ -963,8 +963,9 @@ input[type="checkbox"], input[type="radio"] { accent-color: var(--accent); }
   position: fixed;
   z-index: 11;
   top: 16%;
-  left: 50%;
-  transform: translateX(-50%);
+  left: 0;
+  right: 0;
+  margin-inline: auto;
   width: 440px;
   max-width: 92vw;
   background: var(--box);
@@ -998,8 +999,9 @@ input[type="checkbox"], input[type="radio"] { accent-color: var(--accent); }
   position: fixed;
   z-index: 80;
   top: 12%;
-  left: 50%;
-  transform: translateX(-50%);
+  left: 0;
+  right: 0;
+  margin-inline: auto;
   width: min(600px, 94vw);
   background: var(--box);
   border: 1px solid var(--border);
@@ -1348,11 +1350,11 @@ input[type="checkbox"], input[type="radio"] { accent-color: var(--accent); }
   background: var(--selected);
   color: var(--accent-strong);
   border: 1px solid color-mix(in srgb, var(--accent) 30%, transparent);
-  max-width: 170px;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  max-width: 195px;
+  min-width: 0;
 }
+.branch-pill .icon { flex: none; }
+.branch-pill .ellip { min-width: 0; }
 .cmsg { display: flex; align-items: center; gap: 8px; }
 .cmsg .field { flex: 1; width: auto; }
 .field.desc {
@@ -1368,8 +1370,23 @@ input[type="checkbox"], input[type="radio"] { accent-color: var(--accent); }
   gap: 8px;
   align-items: center;
 }
-.commit-actions .btn.primary.grow { min-height: 34px; }
-.side .btn.primary b { display: inline; margin: 0; font-size: inherit; font-weight: 700; color: inherit; overflow-wrap: anywhere; }
+.commit-actions .btn.ai-pill,
+.commit-actions .ibtn.ai-cfg { flex: none; }
+.commit-actions .btn.primary.grow {
+  min-height: 34px;
+  min-width: 0;
+  overflow: hidden;
+  padding: 5px 12px;
+}
+.commit-btn-label {
+  display: block;
+  min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.side .btn.primary b { display: inline; margin: 0; font-size: inherit; font-weight: 700; color: inherit; white-space: nowrap; }
 
 .undo {
   display: flex;

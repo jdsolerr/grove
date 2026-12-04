@@ -2412,7 +2412,7 @@ export default function App() {
               <div class="commitbox">
                 <div class="commit-head">
                   <span>Mensaje de Commit</span>
-                  <span class="branch-pill" title={branch() ?? ""}><Icon name="gitBranch" size={12} />{branch() ?? "…"}</span>
+                  <span class="branch-pill" title={branch() ?? ""}><Icon name="gitBranch" size={12} /><span class="ellip">{branch() ?? "…"}</span></span>
                 </div>
                 <div class="cmsg">
                   <Avatar name={ident()?.[0] || ident()?.[1] || "?"} email={ident()?.[1]} src={ghUser()?.avatar_url} />
@@ -2439,7 +2439,7 @@ export default function App() {
                   </button>
                   <button class="ibtn ai-cfg" onClick={openAiDlg} title="Configuración de IA"><Icon name="settings" size={15} /></button>
                   <button class="btn primary grow commitbtn" title={`${amend() ? "Actualizar último commit" : "Hacer commit"} en ${branch() ?? "…"} (${isMac ? "⌘⏎" : "Ctrl+⏎"})`} disabled={!finalSummary() || (!included().length && !amend()) || committing()} onClick={doCommit}>
-                    {committing() ? "Haciendo commit…" : amend() ? "Actualizar último" : "Hacer commit"}
+                    <span class="commit-btn-label">{committing() ? "Haciendo commit…" : amend() ? "Actualizar último" : "Hacer commit"}</span>
                   </button>
                 </div>
               </div>
